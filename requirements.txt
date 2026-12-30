@@ -1,0 +1,5 @@
+streamlit==1.69.0
+pandas==3.0.1
+Authlib==1.10.0
+itsdangerous>=2.2
+httpx==0.29.0
