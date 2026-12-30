@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.log
+*.tmp
+.streamlit/secrets.toml
+client_secret*.json
+*.zip
+
+sample/
+*.csv
+unit.txt
+secrets.toml
