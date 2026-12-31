@@ -467,15 +467,21 @@ with summary:
                 st.caption("Review your selected scenario, optionally revise selling rates, and approve the exact reply. Nothing is sent from this page.")
             except Exception:
                 st.warning("The final review page could not be published. Confirm the current pricing inputs and run the proposal again.")
-        goal=st.selectbox("Select scenario for review",scenario_targets)
-        selected_variant=next(v for v in variants if v["target"]==goal)
-        st.caption("Proposed ClickUp table preview — still requires your explicit approval.")
-        st.dataframe(pd.DataFrame(reply_preview(selected_variant["buildings"])).round(2),hide_index=True)
-        if st.checkbox("Compare a negotiated price"):
-            prices={r["Building"]:st.number_input(f"Negotiated THB/m² · {r['Building']}",min_value=0.0,value=float(r["Quote/m²"]),key=f"nego_{i}_{goal}") for i,r in enumerate(selected_variant["buildings"])}
-            revised=negotiate(selected_variant["buildings"],prices)
-            st.dataframe(pd.DataFrame(revised).round(2),hide_index=True,width="stretch")
-            st.caption("The original scenario remains unchanged; revised prices need a separate approval.")
+        st.caption("Tap a scenario row to view the average building quote and negotiation controls.")
+        scenario_selection=st.dataframe(pd.DataFrame([{"Target THB/kg":v["target"],"PT work THB/m²":v["total"]["Base quote/m²"],
+                        "Helix THB/m²":v["total"]["Helix component/m²"],"Total THB/m²":v["total"]["Quote/m²"],
+                        "Total bid THB":v["total"]["Bid THB"],"Profit THB":v["total"]["Profit THB"]} for v in variants]).round(2),
+                        hide_index=True,width="stretch",on_select="rerun",selection_mode="single-row",key="choose_scenario_"+rate_context)
+        if scenario_selection.selection.rows:
+            goal=variants[scenario_selection.selection.rows[0]]["target"]
+            selected_variant=next(v for v in variants if v["target"]==goal)
+            st.caption("Proposed ClickUp table preview — still requires your explicit approval.")
+            st.dataframe(pd.DataFrame(reply_preview(selected_variant["buildings"])).round(2),hide_index=True)
+            if st.checkbox("Compare a negotiated price"):
+                prices={r["Building"]:st.number_input(f"Negotiated THB/m² · {r['Building']}",min_value=0.0,value=float(r["Quote/m²"]),key=f"nego_{i}_{goal}") for i,r in enumerate(selected_variant["buildings"])}
+                revised=negotiate(selected_variant["buildings"],prices)
+                st.dataframe(pd.DataFrame(revised).round(2),hide_index=True,width="stretch")
+                st.caption("The original scenario remains unchanged; revised prices need a separate approval.")
     info = {"Project":name,"Project type":project_type or "","Starting cost basis":rate_origin,"Unit.txt SHA256":rate_hash,"Tier":tier,"Destination":route,"Scope":scope,"Area m²":area,"Strand kg":kg,"Target THB/kg":target,
             "Method":policy,"Exact THB/m²":exact,"Quote THB/m²":quote,"Margin":pct,"Reference margin %":margin,**transport}
     out = io.BytesIO()
