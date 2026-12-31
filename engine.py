@@ -1,4 +1,5 @@
 """MakeBid pricing rules. All costs in THB."""
+from collections.abc import Mapping
 import csv
 import io
 import json
@@ -156,6 +157,37 @@ def deliveries(stories, max_zones, small, large):
         best.append(min(choices,key=lambda item:(item[0],len(item[1]))))
     return best[-1][1]
 
+def plan_building_freight(groups, limits, small, large, factor=1.0):
+    """Plan dispatches separately per building; allocate each dispatch to its own floors."""
+    if set(groups) != set(limits) or not groups:
+        raise ValueError("Specify one shipment option for every building")
+    factor = number(factor)
+    if factor <= 0:
+        raise ValueError("Positive freight multiplier required")
+    small,large = number(small),number(large)
+    plan, allocations, summary = [], {}, []
+    for building, group in groups.items():
+        limit = limits[building]
+        if not group or type(limit) is not int or not 1<=limit<=len(group):
+            raise ValueError("Invalid building shipment grouping")
+        separate = deliveries(group,1,small,large)
+        batches = deliveries(group,limit,small,large)
+        baseline = sum(b["Base THB"] for b in separate)*factor
+        for batch in batches:
+            ids = [int(s) for s in batch["Zones"].split(", ")]
+            total = batch["Base THB"]*factor
+            per_floor = total/len(ids)
+            for i,s in enumerate(ids):
+                if s not in group or s in allocations:
+                    raise ValueError("Shipment crosses buildings or duplicates a floor")
+                allocations[s] = per_floor if i<len(ids)-1 else total-per_floor*(len(ids)-1)
+            plan.append({"Building":building,**batch})
+        adjusted = sum(allocations[s] for s in group)
+        summary.append({"Building":building,"Floors":len(group),"Max floors/dispatch":limit,
+                        "Dispatches":len(batches),"Separate freight THB":baseline,
+                        "Freight THB":adjusted,"Savings THB":baseline-adjusted})
+    return plan,allocations,summary
+
 
 TIERS = ["Hardest · 5", "Competitive · 6", "Standard · 7", "Favorable / small · 8–10",
          "Tiny · over 10 + ฿50k minimum", "Monthly volume", "Custom"]
@@ -193,10 +225,11 @@ def estimate(stories, rates, freight, labor, target, margin=.25, manual=None, ne
     for s,(a,q) in stories.items():
         mat = sum(x*y for x,y in zip(q,rates,strict=True))
         lab = q[0]*labor
-        cost = mat+lab+freight
+        floor_freight = number(freight[s] if isinstance(freight,Mapping) else freight)
+        cost = mat+lab+floor_freight
         details.append({"Story":s,"Area m²":a,"Strand kg":q[0],"Materials":mat,
                         "Helix cost":q[19]*rates[19]+q[20]*rates[20],
-                        "Labor":lab,"Freight":freight,"Cost":cost,"Cost/m²":cost/a,
+                        "Labor":lab,"Freight":floor_freight,"Cost":cost,"Cost/m²":cost/a,
                         "Suggested/m²":cost/a/(1-margin)})
     total = sum(r["Cost"] for r in details)
     exact, trace = solve(total,area,kg,target)
