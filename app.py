@@ -618,8 +618,9 @@ with storytab:
     st.dataframe(pd.DataFrame({"Material":table.Material,"CSV":raw[s][1]+[None],"Priced":stories[s][1],"Unit":table.Unit,
                                "THB":[x*y for x,y in zip(stories[s][1],rates)]}),hide_index=True)
 with calc:
-    st.write("VBA/GD calculates one average price for the total selected area (or each building), never separate floor selling prices. GD starts at strand density × 50 rounded to ฿5. Each step adjusts the price using actual minus target profit/kg. The exact rate is (cost + target × strand kg) / area.")
-    st.line_chart(pd.DataFrame(trace,columns=["Price","Profit/kg"])[["Profit/kg"]].assign(Target=target))
+    st.write("Analytical solution: one average quote per building, never separate floor selling prices. GD is the target profit in THB/kg of strand; the solver calculates the exact rate directly.")
+    st.latex(r"P_{PT}=\\max\\left(0,5\\left\\lceil\\frac{(C+gW)/A-H}{5}\\right\\rceil\\right)")
+    st.caption("C = total building cost (THB), g = GD target (THB/kg), W = strand weight (kg), A = building area (m²), H = rounded helix selling rate (THB/m²). The total quote is PT + helix. Actual profit is checked after rounding; no GD iterations are required.")
     st.write("Quantities round to whole units, ties to even. Ducts combine in pairs (75 + 60 and 47 + 42), each rounded up to 6 m lengths. Bar chairs use 5% of rounded strand kg.")
     st.write("Truck counts use strand alone per dispatch. Up to 6,000 kg uses a 6-wheel trip. Larger loads use 11,500 kg trucks plus any remainder. Proportional freight uses current diesel / 29.94. Legacy Excel VBA uses 1.01 / 0.89 × (1.01 + 0.03 × (fuel − 34)).")
     st.write("Monthly target = 8 + 2 × max(0, 1 − volume / 200). Profit covers the costs shown only. No additional overhead or tax is included.")
