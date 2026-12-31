@@ -88,3 +88,15 @@ def reply_preview(rows):
         areas+=area;weights+=kg;sales+=bid;helix_sales+=hs
     if len(result)>1:result.append(display("Project average",areas,weights,sales,helix_sales))
     return result
+
+def floor_profit_rows(floors,prices):
+    """Compute floor profit using one quoted average rate per building; never optimize by floor."""
+    rows=[]
+    for floor in floors:
+        building=floor["Building"]
+        if building not in prices:raise ValueError("No building-average price for floor")
+        area,cost=_num(floor["Area m²"]),_num(floor["Cost THB"])
+        rate=_num(prices[building])
+        if area<=0:raise ValueError("Positive floor area required")
+        rows.append({"Floor":floor["Floor"],"Profit THB":area*rate-cost})
+    return rows
