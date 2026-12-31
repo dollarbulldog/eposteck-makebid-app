@@ -420,6 +420,25 @@ with editor:
     st.caption("Download to keep a permanent copy or replace the file on your computer via Save As. Cloud defaults can reset on redeploy or restart.")
 current = (name,source,raw,story_labels,span,scope,route,rate_context,rates,labor,freight,tier,target,value,policy,manual,margin,scenario_targets,independent_scenarios,project_type,
            checked.date(),{k:v for k,v in transport.items() if k!="Checked ICT"})
+# A private calculation preview is not an approved reference or final quote.
+if nas_mode and (labor_valid or labor_rows):
+    with st.container(border=True):
+        st.subheader("Draft GD calculation · not approved")
+        st.caption("For input review only. Nothing will be published or sent. The signed approval workflow starts after you confirm the final cost assumptions.")
+        if not labor_valid:
+            st.warning("Grouting or the labor source is not yet confirmed; this draft may exclude additional grouting cost.")
+        preview_details=estimate(stories,rates,freight_by_story,labor_costs,scenario_targets[0],margin/100)[0]
+        preview_groups={b:[r for r in preview_details if story_buildings[r["Story"]]==b] for b in dict.fromkeys(story_buildings[s] for s in stories)}
+        preview_prices={goal:{b:gd_split_rate(rows,goal,solve,helix_uplift) for b,rows in preview_groups.items()} for goal in scenario_targets}
+        preview_variants=compare(preview_details,story_buildings,scenario_targets,separate=True,helix_uplift=helix_uplift,gd_prices=preview_prices)
+        preview_table=[]
+        for v in preview_variants:
+            for row in v["buildings"]:
+                preview_table.append({"Building":row["Building"],"Target THB/kg":v["target"],"Area m²":row["Area m²"],
+                    "Strand kg":row["Strand kg"],"PT THB/m²":row["Base quote/m²"],"Helix THB/m²":row["Helix component/m²"],
+                    "Cost THB":row["Cost THB"],"Bid THB":row["Bid THB"],"Profit THB":row["Profit THB"],"Actual profit THB/kg":row["Profit THB/kg"]})
+        st.dataframe(pd.DataFrame(preview_table).round(2),hide_index=True,width="stretch")
+        st.dataframe(pd.DataFrame([{"Target THB/kg":v["target"],"Total profit THB":v["total"]["Profit THB"],"Actual profit THB/kg":v["total"]["Profit THB/kg"]} for v in preview_variants]).round(2),hide_index=True,width="stretch")
 if not labor_valid:
     pause("Complete and review the subcontractor labor schedule before confirming pricing inputs.")
 if nas_mode:
