@@ -201,8 +201,8 @@ def tier_target(tier, kg, value=9.):
     return dict(zip(TIERS[:3], (5.,6.,7.))).get(tier,value)
 
 
-def solve(cost, area, kg, target):
-    # VBA fixed-step iteration with a bounded step for unusually low densities.
+def solve_legacy(cost, area, kg, target):
+    # Retained only for regression checks: original VBA fixed-step iteration.
     price = round(kg/area*10)*5
     step = min(.9, kg/area)
     trace = []
@@ -216,6 +216,17 @@ def solve(cost, area, kg, target):
     if abs(price-exact) > .0001:
         trace.append((exact,target))
     return exact, trace
+
+
+def solve(cost, area, kg, target):
+    """Exact analytical price for fixed costs and desired profit per kg.
+
+    Retains the (price, trace) interface for existing callers. The single
+    point represents the analytical result, not an iterative history.
+    Cost can be negative after deducting separately priced helix revenue.
+    """
+    exact = (cost + target * kg) / area
+    return exact, [(exact, target)]
 
 
 LABOR_BANDS = ("0–999 kg","1,000–2,499 kg","2,500–3,499 kg","3,500–4,999 kg","5,000+ kg")
