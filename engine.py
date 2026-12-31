@@ -195,6 +195,7 @@ def estimate(stories, rates, freight, labor, target, margin=.25, manual=None, ne
         lab = q[0]*labor
         cost = mat+lab+freight
         details.append({"Story":s,"Area m²":a,"Strand kg":q[0],"Materials":mat,
+                        "Helix cost":q[19]*rates[19]+q[20]*rates[20],
                         "Labor":lab,"Freight":freight,"Cost":cost,"Cost/m²":cost/a,
                         "Suggested/m²":cost/a/(1-margin)})
     total = sum(r["Cost"] for r in details)
