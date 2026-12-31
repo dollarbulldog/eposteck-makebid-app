@@ -54,11 +54,11 @@ def load_review(bridge,approval,code):
     return review
 
 def exact_draft(rows):
-    lines=["| Building | Area (m²) | Approved price (THB/m²) | Average strand weight (kg/m²) |",
-           "|---|---:|---:|---:|"]
+    lines=["| Building | Area (m²) | PT work (THB/m²) | Helix (THB/m²) | Total price (THB/m²) | Average strand weight (kg/m²) |",
+           "|---|---:|---:|---:|---:|---:|"]
     for r in reply_preview(rows):
         building=" ".join(str(r["Building"]).replace("|","/").split())
-        lines.append(f'| {building} | {r["Area (m²)"]:,.2f} | {r["Approved price (THB/m²)"]:,.2f} | {r["Average strand weight (kg/m²)"]:,.2f} |')
+        lines.append(f'| {building} | {r["Area (m²)"]:,.2f} | {r["PT work (THB/m²)"]:,.2f} | {r["Helix (THB/m²)"]:,.2f} | {r["Total price (THB/m²)"]:,.2f} | {r["Average strand weight (kg/m²)"]:,.2f} |')
     return "\n".join(lines)+"\n\nReplied by Codex with my approval."
 
 def approve_reply(bridge,review,goal,prices,draft):
@@ -71,8 +71,10 @@ def approve_reply(bridge,review,goal,prices,draft):
     rows=negotiate(variant["buildings"],prices)
     if sum(r["Profit THB"] for r in rows)<5*sum(r["Strand kg"] for r in rows)-1e-6:
         raise ValueError("Below the MakeBid minimum profit of 5 THB/kg")
+    if any(r["PT work (THB/m²)"]<0 for r in reply_preview(rows)):
+        raise ValueError("Total unit quote is below its helix component")
     if exact_draft(rows)!=draft:raise ValueError("Draft no longer matches chosen prices")
-    receipt={"version":1,"approval_id":review["approval_id"],"project_code":review["project_code"],
+    receipt={"version":1,"draft_schema":2,"approval_id":review["approval_id"],"project_code":review["project_code"],
              "job":review["job"],"review_id":review["review_id"],"reference_id":review["reference_id"],
              "final_approval_id":uuid.uuid4().hex,"approved_at":int(time.time()),
              "synthetic_test":review["project_code"]=="00000","target":goal,
@@ -97,14 +99,34 @@ def render_reply(st,bridge,approval,code):
     st.caption(f'{review["location"]} · {review["project_type"]} · {review["scope"]}')
     if code=="00000":
         st.info("PRIVATE TEST · Approval is simulated; no ClickUp message will be sent.")
-    goals=[v["target"] for v in review["variants"]]
-    st.subheader("Private price scenarios")
-    st.dataframe(pd.DataFrame([{"Target THB/kg":v["target"],"Total quotation THB":v["total"]["Bid THB"],
-                               "Profit THB":v["total"]["Profit THB"],"Profit THB/kg":v["total"]["Profit THB/kg"]}
-                              for v in review["variants"]]).round(2),hide_index=True,width="stretch")
-    goal=st.selectbox("Select a scenario",goals,key="final_goal_"+review["review_id"])
+    # A saved receipt is always visible, even if no new table row is selected.
+    saved=None
+    try:
+        saved=signed_get(bridge,key("final-approval",approval,"json"))
+        if saved and saved["review_id"]==review["review_id"] and saved["project_code"]==code:
+            if saved.get("draft_schema")!=2:
+                st.warning("An earlier approval uses the old quote format. Approve the revised table before submission.")
+            else:
+                st.success("Approval receipt verified · "+("PRIVATE TEST, no ClickUp post" if code=="00000" else "approved for verified submission"))
+                st.caption("Saved receipt: "+saved["final_approval_id"]+" · "+str(saved["approved_at"]))
+                with st.expander("Saved approved reply · exact text",expanded=True):
+                    st.markdown(saved["exact_draft"])
+    except Exception:st.warning("Approval receipt could not be checked.")
+    st.subheader("Choose a private price scenario")
+    st.caption("Tap a row to select that scenario. All selling rates are area-weighted averages, not floor rates.")
+    scenario_frame=pd.DataFrame([{"Target THB/kg":v["target"],"PT work THB/m²":v["total"]["Base quote/m²"],
+                                 "Helix THB/m²":v["total"]["Helix component/m²"],
+                                 "Total THB/m²":v["total"]["Quote/m²"],"Total quotation THB":v["total"]["Bid THB"],
+                                 "Profit THB":v["total"]["Profit THB"],"Profit THB/kg":v["total"]["Profit THB/kg"]}
+                                for v in review["variants"]]).round(2)
+    selected=st.dataframe(scenario_frame,hide_index=True,width="stretch",
+                          selection_mode="single-row",on_select="rerun",key="scenario_table_"+review["review_id"])
+    if not selected.selection.rows:
+        st.info("Select a scenario row to review the exact proposal.")
+        return
+    goal=review["variants"][selected.selection.rows[0]]["target"]
     variant=next(v for v in review["variants"] if v["target"]==goal)
-    st.subheader("Proposed selling rates")
+    st.subheader("Proposed selling rates · building average")
     prices={r["Building"]:st.number_input(f'{r["Building"]} · THB/m²',min_value=0.0,
              value=round(float(r["Quote/m²"]),2),step=5.0,format="%.2f",key=f'final_price_{review["review_id"]}_{goal}_{i}')
             for i,r in enumerate(variant["buildings"])}
@@ -119,9 +141,11 @@ def render_reply(st,bridge,approval,code):
     draft=exact_draft(rows)
     st.subheader("Exact reply for ClickUp")
     st.markdown(draft)
-    st.caption("Only this table and footer are included. Profit and costs stay private.")
-    minimum_ok=total_profit>=5*total_kg-1e-6
-    if not minimum_ok:st.error("Below the MakeBid minimum of 5 THB/kg; raise the price.")
+    if saved and saved.get("draft_schema")==2 and saved.get("review_id")==review["review_id"] and saved.get("exact_draft")!=draft:
+        st.warning("Current edits are not approved. Review and approve the updated exact reply.")
+    st.caption("PT work and helix are quoted separately. Building and project rates are total price divided by total area. Profit and costs stay private.")
+    minimum_ok=total_profit>=5*total_kg-1e-6 and all(r["PT work (THB/m²)"]>=0 for r in reply_preview(rows))
+    if not minimum_ok:st.error("Quote is below the minimum profit or helix allocation; raise the price.")
     digest=hashlib.sha256(draft.encode()).hexdigest()[:24]
     with st.form("final_approval_"+review["review_id"]+"_"+digest):
         checked=st.checkbox("I approve the exact quoted prices and reply shown above.")
@@ -133,13 +157,4 @@ def render_reply(st,bridge,approval,code):
             except ValueError as e:st.error(str(e))
             except Exception:st.error("Could not save approval. Please try again.")
         elif submit:st.warning("Check the approval box first.")
-    try:
-        saved=signed_get(bridge,key("final-approval",approval,"json"))
-        if saved and saved["review_id"]==review["review_id"] and saved["project_code"]==code:
-            st.success("Approval receipt verified · "+("PRIVATE TEST, no ClickUp post" if code=="00000" else "approved for verified submission"))
-            st.caption("Saved receipt: "+saved["final_approval_id"]+" · "+str(saved["approved_at"]))
-            with st.expander("Saved approved reply · exact text",expanded=True):
-                st.markdown(saved["exact_draft"])
-            if saved["exact_draft"]!=draft:
-                st.warning("Current edits are not approved. The saved approval applies only to the exact text above.")
-    except Exception:st.warning("Approval receipt could not be checked.")
+    # Show newly captured approval on the next rerun as well as immediately on submit.
