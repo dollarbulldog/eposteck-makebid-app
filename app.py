@@ -37,6 +37,7 @@ if not linked_request:
 inputs = st.container()
 # Keep request controls in the mobile-visible main page, not the collapsed sidebar.
 request_form = st.container(border=True) if linked_request else None
+transport_panel = st.container(border=True) if linked_request else None
 status = st.empty()
 
 def pause(message):
@@ -123,68 +124,99 @@ with st.sidebar:
     stories = {s:(a,prepare(q,scope=="Hardware only")) for s,(a,q) in raw.items() if span[0]<=s<=span[1]}
     if scope != "All work":
         st.caption("Labor excluded." + (" Cement excluded." if scope=="Hardware only" else ""))
-    st.subheader("Transportation")
-    route = intake["location"] if nas_mode else st.selectbox("Province or Bangkok district",sorted(RATES),index=sorted(RATES).index("Krabi") if demo else None,
-                         format_func=lambda s:"Khon Kaen (Khonkan)" if s=="Khonkan" else s)
-    mode = st.radio("Freight source",["Truck rates","Saved unit.txt rate"],horizontal=True,
-                    index=1 if nas_mode or bundled_rates is not None or ratefile is not None else 0,
-                    key="freight_source_"+rate_widget_key)
-    if mode == "Truck rates" and not route:
-        pause("Choose a province or district in the sidebar to enable Run proposal.")
-    with st.spinner("Checking today's regular diesel in Thailand…"):
-        try:
-            fuel, checked = diesel.check_today()
-            fuel_source = diesel.FEED
-        except (httpx.HTTPError, ValueError, KeyError, TypeError, OverflowError):
-            checked = datetime.now(diesel.ICT)
-            st.warning("Current diesel could not be verified. Pricing paused.")
-            st.link_button("Check Bangchak Hi Diesel S",diesel.WIDGET)
-            st.button("Retry live check")
-            fuel = st.number_input("Today's verified Hi Diesel S · ฿/L",0.01,199.99,value=None,
-                                   key=f"manual-{checked.date()}")
-            if not fuel or not st.checkbox("I checked today's regular diesel",key=f"confirm-{checked.date()}-{fuel}"):
-                pause("Verify the diesel price in the sidebar before running the proposal.")
-            fuel_source = "Manual verification · "+diesel.WIDGET
-    st.caption(f"Regular diesel · ฿{fuel:.2f}/L vs Excel ฿{diesel.BASE:.2f}/L")
-    transport = {"Freight source":mode,"Diesel source":fuel_source,
-                 "Checked ICT":checked.isoformat(timespec="seconds"),"Excel form base THB/L":diesel.BASE,"Diesel change %":(fuel/diesel.BASE-1)*100,
-                 "Diesel THB/L":fuel,"Diesel ratio":fuel/diesel.BASE}
-    plan = []
-    if mode == "Truck rates":
-        c,d = st.columns(2)
-        r6 = c.number_input("Base ฿ / 6-wheel",0.,value=float(RATES[route]["6"]),key=route+"6")
-        r10 = d.number_input("Base ฿ / 10-wheel",0.,value=float(RATES[route]["10"]),key=route+"10")
-        method = st.selectbox("Diesel adjustment",["Proportional","Legacy Excel VBA"])
-        factor = diesel.multiplier(fuel,method=="Legacy Excel VBA")
-        multi_building = len({story_buildings.get(s,"") for s in stories})>1
-        if multi_building:
-            st.caption("Separate floor dispatches across buildings; cross-building grouping is disabled.")
-        combined = not multi_building and len(stories)>1 and st.checkbox("Combine zones in one delivery")
-        limit = st.number_input("Maximum zones per dispatch",2,len(stories),2) if combined else 1
-        separate = deliveries(stories,1,r6,r10)
-        plan = deliveries(stories,limit,r6,r10) if combined else separate
-        baseline = sum(x["Base THB"] for x in separate)*factor
-        n6,n10 = (sum(x[k] for x in plan) for k in ["6-wheel trips","10-wheel trips"])
-        t6,t10 = n6,n10
-        manual_trips = st.checkbox("Override trip counts") if not combined else False
-        if manual_trips:
+    with (transport_panel if linked_request else st.container()):
+        st.subheader("Transportation")
+        route = intake["location"] if nas_mode else st.selectbox("Province or Bangkok district",sorted(RATES),index=sorted(RATES).index("Krabi") if demo else None,
+                             format_func=lambda s:"Khon Kaen (Khonkan)" if s=="Khonkan" else s)
+        mode = st.radio("Freight source",["Truck rates","Saved unit.txt rate"],horizontal=True,
+                        index=1 if nas_mode or bundled_rates is not None or ratefile is not None else 0,
+                        key="freight_source_"+rate_widget_key)
+        if mode == "Truck rates" and not route:
+            pause("Choose a province or district in the sidebar to enable Run proposal.")
+        # Keep the live reference distinct from the price used in a bid.
+        fuel_basis = "Saved freight · no fuel adjustment"
+        if mode == "Truck rates":
+            fuel_basis = st.radio("Diesel price for this estimate",
+                                  ["Today's verified price","Assumed price at construction"],
+                                  horizontal=False,key="fuel_basis_"+rate_widget_key,
+                                  help="For bidding, use an expected future diesel price. Today's reference remains visible.")
+        today_fuel = None
+        today_source = "Unavailable"
+        with st.spinner("Checking today's regular diesel in Thailand…"):
+            try:
+                today_fuel, checked = diesel.check_today()
+                today_source = diesel.FEED
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, OverflowError):
+                checked = datetime.now(diesel.ICT)
+                st.warning("Today's diesel reference could not be verified.")
+                st.link_button("Check Bangchak Hi Diesel S",diesel.WIDGET)
+                st.button("Retry live check")
+                if fuel_basis == "Today's verified price":
+                    today_fuel = st.number_input("Today's verified Hi Diesel S · ฿/L",0.01,199.99,value=None,
+                                                 key=f"manual-{checked.date()}-{rate_widget_key}")
+                    if not today_fuel or not st.checkbox("I checked today's regular diesel",key=f"confirm-{checked.date()}-{today_fuel}-{rate_widget_key}"):
+                        pause("Verify today's diesel or select an assumed construction price.")
+                    today_source = "Manual verification · "+diesel.WIDGET
+        fuel = None
+        fuel_source = "Not applied · saved project freight"
+        if fuel_basis == "Assumed price at construction":
+            fuel = st.number_input("Assumed construction diesel · ฿/L",min_value=0.01,max_value=199.99,
+                                   value=float(today_fuel) if today_fuel is not None else None,step=0.50,
+                                   key="assumed_fuel_"+rate_widget_key,
+                                   help="The freight calculation uses this planning assumption, not the live price.")
+            if fuel is None:
+                pause("Enter the assumed diesel price for construction.")
+            fuel_source = "User assumption · future construction"
+        elif fuel_basis == "Today's verified price":
+            fuel = today_fuel
+            fuel_source = today_source
+        if today_fuel is not None:
+            st.caption(f"Today's verified diesel: ฿{today_fuel:.2f}/L")
+        if fuel is not None:
+            st.caption(f"Diesel applied: ฿{fuel:.2f}/L · Excel base ฿{diesel.BASE:.2f}/L")
+        transport = {"Freight source":mode,"Diesel source":fuel_source,"Diesel basis":fuel_basis,
+                     "Today's diesel THB/L":today_fuel,"Today's diesel source":today_source,
+                     "Checked ICT":checked.isoformat(timespec="seconds"),"Excel form base THB/L":diesel.BASE,
+                     "Diesel change %":(fuel/diesel.BASE-1)*100 if fuel is not None else None,
+                     "Diesel THB/L":fuel,"Diesel ratio":fuel/diesel.BASE if fuel is not None else None}
+        plan = []
+        if mode == "Truck rates":
             c,d = st.columns(2)
-            t6 = c.number_input("6-wheel trips",0,value=n6,key=f"s{span}{n6}{demo}")
-            t10 = d.number_input("10-wheel trips",0,value=n10,key=f"l{span}{n10}{demo}")
-            plan = []
-        raw_total = t6*r6+t10*r10
-        freight = raw_total*factor/len(stories)
-        transport.update({"6-wheel trips":t6,"10-wheel trips":t10,"6-wheel rate":r6,"10-wheel rate":r10,
-                          "Adjusted 6-wheel THB":r6*factor,"Adjusted 10-wheel THB":r10*factor,
-                          "Adjustment":method,"Multiplier":factor,"Base freight THB":raw_total,
-                          "Adjusted freight THB":raw_total*factor,"Separate freight THB":baseline,
-                          "Maximum zones":limit,"Manual trips":manual_trips,"Savings THB":baseline-raw_total*factor})
-        st.caption(f"{t6} × 6-wheel · {t10} × 10-wheel. Freight split equally across {len(stories)} stories.")
-    else:
-        freight = st.number_input("Freight ฿ / story",0.,value=base[23],key="freight_"+rate_widget_key)
-        transport.update({"Adjustment":"Already priced · no second adjustment","Adjusted freight THB":freight*len(stories)})
-        st.caption("Destination rates and fuel adjustment are bypassed.")
-    st.write(f"**฿{freight:,.2f}** per story")
+            r6 = c.number_input("Base ฿ / 6-wheel",0.,value=float(RATES[route]["6"]),key=route+"6")
+            r10 = d.number_input("Base ฿ / 10-wheel",0.,value=float(RATES[route]["10"]),key=route+"10")
+            method = st.selectbox("Diesel adjustment",["Proportional","Legacy Excel VBA"])
+            factor = diesel.multiplier(fuel,method=="Legacy Excel VBA")
+            if factor <= 0:
+                pause("The selected diesel price gives a non-positive freight adjustment. Check the fuel assumption or adjustment method.")
+            multi_building = len({story_buildings.get(s,"") for s in stories})>1
+            if multi_building:
+                st.caption("Separate floor dispatches across buildings; cross-building grouping is disabled.")
+            combined = not multi_building and len(stories)>1 and st.checkbox("Combine zones in one delivery")
+            limit = st.number_input("Maximum zones per dispatch",2,len(stories),2) if combined else 1
+            separate = deliveries(stories,1,r6,r10)
+            plan = deliveries(stories,limit,r6,r10) if combined else separate
+            baseline = sum(x["Base THB"] for x in separate)*factor
+            n6,n10 = (sum(x[k] for x in plan) for k in ["6-wheel trips","10-wheel trips"])
+            t6,t10 = n6,n10
+            manual_trips = st.checkbox("Override trip counts") if not combined else False
+            if manual_trips:
+                c,d = st.columns(2)
+                t6 = c.number_input("6-wheel trips",0,value=n6,key=f"s{span}{n6}{demo}")
+                t10 = d.number_input("10-wheel trips",0,value=n10,key=f"l{span}{n10}{demo}")
+                plan = []
+            raw_total = t6*r6+t10*r10
+            freight = raw_total*factor/len(stories)
+            transport.update({"6-wheel trips":t6,"10-wheel trips":t10,"6-wheel rate":r6,"10-wheel rate":r10,
+                              "Adjusted 6-wheel THB":r6*factor,"Adjusted 10-wheel THB":r10*factor,
+                              "Adjustment":method,"Multiplier":factor,"Base freight THB":raw_total,
+                              "Adjusted freight THB":raw_total*factor,"Separate freight THB":baseline,
+                              "Maximum zones":limit,"Manual trips":manual_trips,"Savings THB":baseline-raw_total*factor})
+            st.caption(f"{t6} × 6-wheel · {t10} × 10-wheel. Freight split equally across {len(stories)} stories.")
+        else:
+            freight = st.number_input("Freight ฿ / story",0.,value=base[23],key="freight_"+rate_widget_key)
+            transport.update({"Adjustment":"Already priced · no second adjustment","Adjusted freight THB":freight*len(stories)})
+            st.caption("Destination rates and fuel adjustment are bypassed.")
+        st.write(f"**฿{freight:,.2f}** per story")
     st.subheader("Pricing")
     kg = sum(q[0] for a,q in stories.values())
     tier = st.selectbox("Project tier · THB/kg", TIERS,index=2)
@@ -222,10 +254,13 @@ header = st.container()
 with st.container(border=True):
     st.subheader("Diesel & delivery check")
     st.caption(f"[Bangchak · Hi Diesel S]({diesel.WIDGET}) · Bangkok reference excluding provincial tax · "
-               f"{checked:%d %b %Y · %H:%M:%S} ICT · {'Live feed' if fuel_source==diesel.FEED else 'Manually verified'}")
-    st.write(f"Regular diesel **฿{fuel:.2f}/L** ÷ Excel form base **฿{diesel.BASE:.2f}/L** "
-             f"= **{fuel/diesel.BASE:.6f}×** ({fuel/diesel.BASE-1:+.2%})")
+               f"{checked:%d %b %Y · %H:%M:%S} ICT")
+    st.write(f"Today's reference: **฿{today_fuel:.2f}/L** ({'live feed' if today_source==diesel.FEED else 'manually verified'})" if today_fuel is not None else "Today's reference: unavailable.")
     if mode=="Truck rates":
+        st.write(f"**{fuel_basis}: ฿{fuel:.2f}/L** ÷ Excel form base **฿{diesel.BASE:.2f}/L** "
+                 f"= **{fuel/diesel.BASE:.6f}×** ({fuel/diesel.BASE-1:+.2%})")
+        if fuel_basis == "Assumed price at construction":
+            st.caption("Planning assumption only; not a live or forecast fuel quote.")
         if method=="Legacy Excel VBA":
             st.write(f"Legacy Excel VBA factor = 1.01 / 0.89 × (1.01 + ({fuel:.2f} − 34) × 0.03) = **{factor:.6f}×**")
         st.write(f"{method} freight · ฿{raw_total:,.2f} × {factor:.6f} = **฿{raw_total*factor:,.2f}** "
@@ -286,7 +321,7 @@ if nas_mode:
     confirmation_key=hashlib.sha256(repr(current).encode()).hexdigest()[:24]
     with (st.container(border=True) if linked_request else st.sidebar):
         with st.form("rate_approval_"+confirmation_key):
-            st.caption("Review the Unit prices tab and freight calculation before approving. Transportation and other advanced settings are in the sidebar.")
+            st.caption("Review the Unit prices tab and freight calculation before approving. Other advanced settings are in the sidebar.")
             confirmed=st.checkbox("I confirm the current unit prices, labor, freight, scope and profit targets.")
             approve_rates=st.form_submit_button("Confirm pricing inputs")
         if approve_rates and confirmed:
