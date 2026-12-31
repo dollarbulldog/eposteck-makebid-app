@@ -18,7 +18,7 @@ from engine import ROOT, ITEMS, RATES, WEIGHTS, project, units, prepare, trucks,
 from nas_ui import select_nas
 from nas_bridge_client import NASBridge
 from pricing_reference import make_reference, save_reference, read_reference, reference_bytes, filename as reference_filename
-from pricing_scenarios import compare, negotiate, reply_preview
+from pricing_scenarios import compare, negotiate, reply_preview, helix_charge_per_m2
 from approval_review import publish_review, review_link, render_reply
 
 if st.query_params.get("stage") == "reply":
@@ -322,6 +322,9 @@ with editor:
     edited = pd.concat([strand_row,edited_other],ignore_index=True)
     edited["Quantity"] = qty
     rates = [number(x) for x in edited["THB/unit"]]
+    helix_uplift=st.number_input("Helix uplift after whole-baht rounding · THB/m²",min_value=0.0,max_value=20.0,value=1.0,step=0.5,key="helix_uplift_"+rate_widget_key,
+                                 help="For a nonzero helix cost, first round up to the next whole THB/m², then add this allowance. No charge if no helix.")
+    transport["Helix rounding uplift THB/m²"]=helix_uplift
     unit_data = ("\n".join(map(str,rates+[freight,labor]))+"\n").encode()
     st.caption("Line 24 stores current freight per story. Uploading a file overrides your saved default for that project.")
     a,b,c = st.columns(3)
@@ -426,8 +429,13 @@ with summary:
     helix_cost = float(df["Helix cost"].sum())
     st.write(f"Margin **{pct}** · Material weight **{materials['Weight kg'].sum():,.1f} kg**")
     st.subheader("Quote breakdown · base + helix")
-    st.metric("THB/m²",f"{quote-helix_cost/area:,.2f} + {helix_cost/area:,.2f} = {quote:,.2f}")
-    st.caption(f"Equivalent THB/kg strand: {(revenue-helix_cost)/kg:,.2f} + {helix_cost/kg:,.2f} = {revenue/kg:,.2f}. Helix is separated at material cost; the total selling price and profit are unchanged.")
+    if nas_mode:
+        hgroups=df.groupby("Building")[["Area m²","Helix cost"]].sum()
+        helix_sale=sum(helix_charge_per_m2(row["Helix cost"],row["Area m²"],helix_uplift)*row["Area m²"] for _,row in hgroups.iterrows())
+    else:
+        helix_sale=helix_charge_per_m2(helix_cost,area,helix_uplift)*area
+    st.metric("THB/m²",f"{quote-helix_sale/area:,.2f} + {helix_sale/area:,.2f} = {quote:,.2f}")
+    st.caption(f"Equivalent THB/kg strand: {(revenue-helix_sale)/kg:,.2f} + {helix_sale/kg:,.2f} = {revenue/kg:,.2f}. Helix component is rounded up, plus ฿{helix_uplift:g}/m²; total selling price and profit are unchanged.")
     with st.expander("Material totals and weights"):
         st.dataframe(materials.round(5),hide_index=True)
     comparisons = []
@@ -440,12 +448,12 @@ with summary:
     with st.expander("Compare requested profit scenarios · rounded up to ฿5/m²",expanded=True):
         st.dataframe(scenarios.round(2),hide_index=True,width="stretch")
     if nas_mode:
-        variants=compare(details,story_buildings,scenario_targets,separate=independent_scenarios)
+        variants=compare(details,story_buildings,scenario_targets,separate=independent_scenarios,helix_uplift=helix_uplift)
         variant_rows=[{"Target THB/kg":v["target"],**row} for v in variants for row in v["buildings"]+[v["total"]]]
         st.subheader("Private building scenarios")
         st.caption("All alternatives use the same verified cost basis. Profit and cost remain private.")
         st.dataframe(pd.DataFrame(variant_rows).round(2),hide_index=True,width="stretch")
-        st.caption("Base quote plus helix component is shown per m² and per kg of strand. Helix is shown at material cost; no extra charge is added to the total.")
+        st.caption("Base quote plus helix component is shown per m² and per kg of strand. Helix is rounded up plus the selected allowance; no extra charge is added to the total.")
         if linked_request:
             try:
                 approved_ref=st.session_state.get("approved_reference_"+confirmation_key)
