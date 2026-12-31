@@ -19,6 +19,11 @@ from nas_ui import select_nas
 from nas_bridge_client import NASBridge
 from pricing_reference import make_reference, save_reference, read_reference, reference_bytes, filename as reference_filename
 from pricing_scenarios import compare, negotiate, reply_preview
+from approval_review import publish_review, review_link, render_reply
+
+if st.query_params.get("stage") == "reply":
+    render_reply(st,NASBridge(st.secrets["nas_bridge"]),st.query_params.get("approval",""),st.query_params.get("code",""))
+    st.stop()
 
 example = "Demo project"
 previous = st.session_state.pop("priced_inputs",None)
@@ -421,6 +426,17 @@ with summary:
         st.subheader("Private building scenarios")
         st.caption("All alternatives use the same verified cost basis. Profit and cost remain private.")
         st.dataframe(pd.DataFrame(variant_rows).round(2),hide_index=True,width="stretch")
+        if linked_request:
+            try:
+                approved_ref=st.session_state.get("approved_reference_"+confirmation_key)
+                if not approved_ref:
+                    raise ValueError("Current reference must be confirmed in this session")
+                publish_review(NASBridge(st.secrets["nas_bridge"]),st.query_params["approval"],
+                               intake["code"],st.session_state["nas_received_job"],approved_ref,variants)
+                st.link_button("Open final reply approval page",review_link(st.query_params["approval"],intake["code"]),type="primary",width="stretch")
+                st.caption("Review your selected scenario, optionally revise selling rates, and approve the exact reply. Nothing is sent from this page.")
+            except Exception:
+                st.warning("The final review page could not be published. Confirm the current pricing inputs and run the proposal again.")
         goal=st.selectbox("Select scenario for review",scenario_targets)
         selected_variant=next(v for v in variants if v["target"]==goal)
         st.caption("Proposed ClickUp table preview — still requires your explicit approval.")
