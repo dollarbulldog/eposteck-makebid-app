@@ -8,7 +8,7 @@ TRANSPORT_FIELDS = ("Freight source","Diesel source","Diesel basis","Today's die
                     "Today's diesel source","Checked ICT","Excel form base THB/L","Diesel THB/L",
                     "Diesel ratio","Adjustment","Multiplier","6-wheel rate","10-wheel rate",
                     "6-wheel trips","10-wheel trips","Adjusted freight THB","Base freight THB",
-                    "Combined shipment","Maximum zones","Manual trips","Savings THB","Helix rounding uplift THB/m²")
+                    "Combined shipment","Maximum zones","Manual trips","Savings THB","Helix rounding uplift THB/m²","Grouping by building","Freight by building","Freight by floor")
 
 def make_reference(code, name, intake, unit_data, source_hash, origin, buildings, transport):
     if not CODE.fullmatch(code): raise ValueError("Invalid project code")
@@ -47,7 +47,7 @@ def save_reference(bridge, approval, code, job, record):
 def read_reference(bridge, approval, code, job):
     path=key("reference",approval,"json")
     if not exists(bridge.s3,bridge.bucket,path):return None
-    data=json.loads(read_limited(bridge.s3,bridge.bucket,path,65536))
+    data=json.loads(read_limited(bridge.s3,bridge.bucket,path,262144))
     if set(data)!={"version","approval_id","job","reference","signature"}:raise ValueError("Malformed approved reference")
     unsigned={k:v for k,v in data.items() if k!="signature"}
     if not hmac.compare_digest(data["signature"],token(bridge.secret,unsigned)):
