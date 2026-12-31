@@ -146,7 +146,15 @@ def render_reply(st,bridge,approval,code):
     st.caption(f"{len(rows)} building(s) · one approval for all")
     total_profit=sum(r["Profit THB"] for r in rows)
     total_kg=sum(r["Strand kg"] for r in rows)
-    st.metric("Private total project profit",f"฿{total_profit:,.2f}",f"฿{total_profit/total_kg:,.2f}/kg")
+    st.subheader("Private profit summary")
+    st.dataframe(pd.DataFrame([{"Building":r["Building"],"Target ฿/kg":choices[r["Building"]],
+                               "Profit ฿":r["Profit THB"],"Actual ฿/kg":r["Profit THB/kg"]}
+                              for r in rows]).round(2),hide_index=True,width="stretch",
+                 column_config={"Profit ฿":st.column_config.NumberColumn(format="localized"),"Actual ฿/kg":st.column_config.NumberColumn(format="%.2f")})
+    c1,c2=st.columns(2)
+    c1.metric("Total project profit",f"฿{total_profit:,.2f}")
+    c2.metric("Average profit / kg",f"฿{total_profit/total_kg:,.2f}")
+    st.caption("Average profit = total building profit divided by total strand weight.")
     if review.get("floor_rows"):
         st.subheader("Profit by floor · THB")
         st.caption("Computed using the current average quoted price for each building; no floor selling prices are proposed.")
