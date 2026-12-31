@@ -167,7 +167,10 @@ with st.sidebar:
                 for i,band in enumerate(LABOR_BANDS):
                     band_rates.append(st.number_input(band+(" · THB lump sum" if i==0 else " · THB/kg"),min_value=0.,value=default_bands[i],step=0.25,key=f"labor_band_{i}_{lk}"))
                 grout_opts=["Not yet confirmed","Included in listed labor rate","Add separate grout rate"]
-                grout_basis=st.radio("Grouting labor",grout_opts,index=grout_opts.index((draft or {}).get("grout_basis",grout_opts[0])),key="grout_basis_"+lk)
+                # Owner policy: normally the labor rate includes grout. Explicit separate charges override this default.
+                grout_default=(draft or {}).get("grout_basis",grout_opts[1])
+                if grout_default not in (grout_opts[1],grout_opts[2]): grout_default=grout_opts[1]
+                grout_basis=st.radio("Grouting labor",grout_opts,index=grout_opts.index(grout_default),key="grout_basis_included_"+lk,help="Included by default; select separate only when specified.")
                 grout_rate=st.number_input("Additional grout labor · THB/kg",min_value=0.,value=float((draft or {}).get("grout_rate",0.0)),step=.05,key="grout_rate_"+lk) if grout_basis==grout_opts[2] else 0.
                 try:
                     labor_costs,labor_rows=labor_schedule(stories,band_rates,grout_rate)
