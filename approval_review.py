@@ -3,7 +3,7 @@ import hashlib, hmac, json, math, time, uuid
 from urllib.parse import urlencode
 from protocol import key, json_bytes, exists, read_limited, token, JOB, CODE
 from pricing_reference import read_reference
-from pricing_scenarios import negotiate, reply_preview
+from pricing_scenarios import negotiate, reply_preview, floor_profit_rows
 
 def signed_put(bridge, path, payload):
     bridge.s3.put_object(Bucket=bridge.bucket,Key=path,
@@ -24,7 +24,7 @@ def review_link(approval,code):
     if not JOB.fullmatch(approval) or not CODE.fullmatch(code):raise ValueError("Invalid request")
     return "https://eposteck-makebid.streamlit.app/?"+urlencode({"approval":approval,"code":code,"stage":"reply"})
 
-def publish_review(bridge,approval,code,job,reference,variants):
+def publish_review(bridge,approval,code,job,reference,variants,*,floor_rows=None):
     lookup=bridge.intake_receipt(approval,code)
     if not lookup or lookup["job"]!=job:raise ValueError("Project approval changed")
     current=read_reference(bridge,approval,code,job)
@@ -33,7 +33,7 @@ def publish_review(bridge,approval,code,job,reference,variants):
     payload={"version":1,"approval_id":approval,"project_code":code,"job":job,
              "reference_id":reference["reference_id"],"project_name":reference["project_name"],
              "location":reference["location"],"project_type":reference["project_type"],
-             "scope":reference["scope"],"variants":variants}
+             "scope":reference["scope"],"variants":variants,"floor_rows":floor_rows or []}
     old=signed_get(bridge,key("reply-review",approval,"json"))
     if old and all(old.get(k)==v for k,v in payload.items()) and 0<=time.time()-old["created_at"]<=43200:
         return old
@@ -138,6 +138,14 @@ def render_reply(st,bridge,approval,code):
     total_profit=sum(r["Profit THB"] for r in rows)
     total_kg=sum(r["Strand kg"] for r in rows)
     st.metric("Private estimated project profit",f"฿{total_profit:,.2f}",f"฿{total_profit/total_kg:,.2f}/kg")
+    if review.get("floor_rows"):
+        st.subheader("Profit by floor · THB")
+        st.caption("Computed using the current average quoted price for each building; no floor selling prices are proposed.")
+        chart=pd.DataFrame(floor_profit_rows(review["floor_rows"],prices))
+        st.bar_chart(chart.set_index("Floor")["Profit THB"],height=260,color="#108477")
+        losses=chart.loc[chart["Profit THB"]<0,"Floor"].tolist()
+        if losses:st.warning("Below cost at the average rate: "+", ".join(losses))
+    else:st.caption("Rerun the latest estimate to include the private floor profit chart.")
     draft=exact_draft(rows)
     st.subheader("Exact reply for ClickUp")
     st.markdown(draft)
