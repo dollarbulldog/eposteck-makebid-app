@@ -11,7 +11,7 @@ st.set_page_config(page_title="POSTECK · MakeBid", layout="wide")
 # Keep the Streamlit app private and restrict viewers to the authorized owner; native hosting authentication is the active access control.
 
 from engine import TIERS, tier_target
-from engine import deliveries, solve
+from engine import deliveries, solve, plan_building_freight
 import rate_store
 import diesel
 import httpx
@@ -197,16 +197,18 @@ with st.sidebar:
             groups = {}
             for story,values in stories.items():
                 groups.setdefault(story_buildings.get(story,"Project"),{})[story]=values
-            max_group = max(map(len,groups.values()))
-            combine_requested = st.checkbox("Combine shipments within each building",value=False,
-                                            disabled=max_group<2,key="combine_"+rate_widget_key)
-            combined = bool(combine_requested and max_group>=2)
-            if max_group<2:
-                st.caption("Only one selected floor/zone per building; combined shipment is not applicable.")
-            elif len(groups)>1:
-                st.caption("Grouping is allowed within each building only; no cross-building shipments.")
-            limit = (2 if max_group==2 else st.number_input("Maximum zones per dispatch",2,max_group,2,
-                                                           key="combine_limit_"+rate_widget_key)) if combined else 1
+            grouping_limits = {}
+            st.caption("Default: separate shipments for every floor. Choose grouping independently for each building.")
+            for building, group in groups.items():
+                bk=hashlib.sha256(str(building).encode()).hexdigest()[:12]
+                prefix=f"{building} · " if nas_mode else ""
+                if len(group)<2:
+                    grouping_limits[building]=1
+                    st.caption(prefix+"One floor · separate shipment")
+                    continue
+                grouped=st.checkbox(prefix+"Group consecutive floors",value=False,key="group_"+rate_widget_key+"_"+bk)
+                grouping_limits[building]=(2 if len(group)==2 else int(st.number_input(prefix+"Maximum floors per dispatch",2,len(group),2,key="group_limit_"+rate_widget_key+"_"+bk))) if grouped else 1
+            combined=any(n>1 for n in grouping_limits.values())
             with st.expander("Advanced freight rates and adjustment",expanded=False):
                 c,d = st.columns(2)
                 r6 = c.number_input("Base ฿ / 6-wheel",0.,value=float(RATES[route]["6"]),key="truck6_"+route+"_"+rate_widget_key)
@@ -215,30 +217,37 @@ with st.sidebar:
             factor = diesel.multiplier(fuel,method=="Legacy Excel VBA")
             if factor <= 0:
                 pause("The selected diesel price gives a non-positive freight adjustment. Check the fuel assumption or adjustment method.")
-            separate = deliveries(stories,1,r6,r10)
-            plan = [batch for group in groups.values() for batch in deliveries(group,limit,r6,r10)] if combined else separate
-            baseline = sum(x["Base THB"] for x in separate)*factor
+            plan,freight_by_story,building_freight = plan_building_freight(groups,grouping_limits,r6,r10,factor)
+            baseline = sum(x["Separate freight THB"] for x in building_freight)
             n6,n10 = (sum(x[k] for x in plan) for k in ["6-wheel trips","10-wheel trips"])
             t6,t10 = n6,n10
-            manual_trips = st.checkbox("Override trip counts") if not combined else False
+            # Global overrides would transfer costs between buildings. Keep the legacy option only for a single building.
+            manual_trips = st.checkbox("Override trip counts") if not combined and len(groups)==1 else False
             if manual_trips:
                 c,d = st.columns(2)
                 t6 = c.number_input("6-wheel trips",0,value=n6,key=f"s{span}{n6}{demo}")
                 t10 = d.number_input("10-wheel trips",0,value=n10,key=f"l{span}{n10}{demo}")
                 plan = []
+                adjusted=(t6*r6+t10*r10)*factor
+                freight_by_story={s:adjusted/len(stories) for s in stories}
+                building_freight[0].update({"Dispatches":None,"Freight THB":adjusted,"Savings THB":baseline-adjusted})
             raw_total = t6*r6+t10*r10
-            freight = raw_total*factor/len(stories)
+            freight = raw_total*factor/len(stories) # summary only, not used to price floors
             transport.update({"6-wheel trips":t6,"10-wheel trips":t10,"6-wheel rate":r6,"10-wheel rate":r10,
                               "Adjusted 6-wheel THB":r6*factor,"Adjusted 10-wheel THB":r10*factor,
                               "Adjustment":method,"Multiplier":factor,"Base freight THB":raw_total,
                               "Adjusted freight THB":raw_total*factor,"Separate freight THB":baseline,
-                              "Maximum zones":limit,"Combined shipment":combined,"Manual trips":manual_trips,"Savings THB":baseline-raw_total*factor})
-            st.caption(f"{t6} × 6-wheel · {t10} × 10-wheel. Freight split equally across {len(stories)} stories.")
+                              "Grouping by building":grouping_limits,"Freight by building":building_freight,
+                              "Freight by floor":[{"Floor":str(story_labels.get(s,s)),"THB":f} for s,f in freight_by_story.items()],
+                              "Combined shipment":combined,"Manual trips":manual_trips,"Savings THB":baseline-raw_total*factor})
+            st.caption(f"**฿{raw_total*factor:,.2f} total freight** · {t6} × 6-wheel · {t10} × 10-wheel. Costs allocated within each dispatch; never across buildings.")
         else:
             freight = st.number_input("Freight ฿ / story",0.,value=base[23],key="freight_"+rate_widget_key)
-            transport.update({"Adjustment":"Already priced · no second adjustment","Adjusted freight THB":freight*len(stories)})
+            freight_by_story={s:freight for s in stories}
+            transport.update({"Adjustment":"Already priced · no second adjustment","Adjusted freight THB":freight*len(stories),"Combined shipment":False,"Freight by floor":[{"Floor":str(story_labels.get(s,s)),"THB":f} for s,f in freight_by_story.items()]})
             st.caption("Switch to Truck rates above to change the diesel assumption or combine shipments.")
-        st.write(f"**฿{freight:,.2f}** per story")
+        if mode=="Saved unit.txt rate":
+            st.write(f"**฿{freight:,.2f}** per floor · no grouping")
     st.subheader("Pricing")
     kg = sum(q[0] for a,q in stories.values())
     scenario_text = ", ".join(map(str,intake["targets"])) if nas_mode else st.text_input("Comparison targets · THB/kg", "5, 6, 7, 8, 9, 10")
@@ -294,9 +303,10 @@ with st.container(border=True):
         if method=="Legacy Excel VBA":
             st.write(f"Legacy Excel VBA factor = 1.01 / 0.89 × (1.01 + ({fuel:.2f} − 34) × 0.03) = **{factor:.6f}×**")
         st.write(f"{method} freight · ฿{raw_total:,.2f} × {factor:.6f} = **฿{raw_total*factor:,.2f}** "
-                 f"({factor-1:+.2%}) · **฿{freight:,.2f} per story**")
+                 f"({factor-1:+.2%}) · allocated to dispatched floors only")
         st.caption(f"6-wheel ฿{r6:,.2f} → ฿{r6*factor:,.2f} × {t6} trips   |   "
                    f"10-wheel ฿{r10:,.2f} → ฿{r10*factor:,.2f} × {t10} trips")
+        st.dataframe(pd.DataFrame(building_freight).round(2),hide_index=True,width="stretch")
         if combined:
             st.success(f"Separate deliveries ฿{baseline:,.2f} → combined ฿{raw_total*factor:,.2f} · "
                        f"Save ฿{baseline-raw_total*factor:,.2f}")
@@ -335,8 +345,9 @@ with editor:
     helix_uplift=st.number_input("Helix uplift after whole-baht rounding · THB/m²",min_value=0.0,max_value=20.0,value=1.0,step=0.5,key="helix_uplift_"+rate_widget_key,
                                  help="For a nonzero helix cost, first round up to the next whole THB/m², then add this allowance. No charge if no helix.")
     transport["Helix rounding uplift THB/m²"]=helix_uplift
-    unit_data = ("\n".join(map(str,rates+[freight,labor]))+"\n").encode()
-    st.caption("Line 24 stores current freight per story. Uploading a file overrides your saved default for that project.")
+    unit_freight=base[23] if mode=="Truck rates" else freight
+    unit_data = ("\n".join(map(str,rates+[unit_freight,labor]))+"\n").encode()
+    st.caption("Line 24 retains the saved per-floor freight rate when using truck calculations. The approved reference records the actual freight allocated to each floor.")
     a,b,c = st.columns(3)
     if a.button("Overwrite saved unit.txt" if saved else "Save as default unit.txt",
                 type="primary",key="save_rates",width="stretch"):
@@ -393,13 +404,13 @@ if not clicked and current != previous:
                 else "Inputs changed. Select Run proposal to refresh the quote and downloads.")
     st.stop()
 st.session_state.priced_inputs = current
-details, exact, trace = estimate(stories,rates,freight,labor if scope=="All work" else 0.,target,margin/100,manual,"nearest" in policy)
+details, exact, trace = estimate(stories,rates,freight_by_story,labor if scope=="All work" else 0.,target,margin/100,manual,"nearest" in policy)
 if nas_mode:
     # Use the existing GD engine on each complete building, not on individual floors.
     building_stories={b:{story:values for story,values in stories.items() if story_buildings[story]==b} for b in dict.fromkeys(story_buildings[story] for story in stories)}
     original_details=details
     gd_prices={goal:{b:gd_split_rate([r for r in original_details if r["Story"] in group],goal,solve,helix_uplift) for b,group in building_stories.items()} for goal in scenario_targets}
-    details=sorted([row for b,group in building_stories.items() for row in estimate(group,rates,freight,labor if scope=="All work" else 0.,target,manual=gd_prices[target][b])[0]],key=lambda r:r["Story"])
+    details=sorted([row for b,group in building_stories.items() for row in estimate(group,rates,freight_by_story,labor if scope=="All work" else 0.,target,manual=gd_prices[target][b])[0]],key=lambda r:r["Story"])
 df = pd.DataFrame(details)
 if nas_mode:
     df["Building"] = df["Story"].map(story_buildings)
@@ -459,7 +470,7 @@ with summary:
     comparisons = []
     for goal in scenario_targets:
         label = f"Target {goal:g} THB/kg"
-        rate = estimate(stories,rates,freight,labor if scope=="All work" else 0.,goal)[0][0]["Quote/m²"]
+        rate = estimate(stories,rates,freight_by_story,labor if scope=="All work" else 0.,goal)[0][0]["Quote/m²"]
         gain = rate*area-cost
         comparisons.append([label,goal,rate,rate*area,gain,gain/kg])
     scenarios = pd.DataFrame(comparisons,columns=["Tier","Target/kg","Quote/m²","Bid THB","Profit THB","Actual/kg"])
@@ -512,6 +523,9 @@ with summary:
             z.writestr("buildings.csv",bdf.to_csv(index=False,float_format="%.6f").encode("utf-8-sig"))
             z.writestr("building_scenarios.csv",pd.DataFrame(variant_rows).to_csv(index=False,float_format="%.6f").encode("utf-8-sig"))
             z.writestr("project_scenarios.csv",pd.DataFrame(project_scenarios).to_csv(index=False,float_format="%.6f").encode("utf-8-sig"))
+        z.writestr("freight_by_floor.csv",pd.DataFrame(transport["Freight by floor"]).to_csv(index=False,float_format="%.6f").encode("utf-8-sig"))
+        if mode=="Truck rates":
+            z.writestr("freight_by_building.csv",pd.DataFrame(building_freight).to_csv(index=False,float_format="%.6f").encode("utf-8-sig"))
         if plan:
             z.writestr("deliveries.csv",pd.DataFrame(plan).to_csv(index=False,float_format="%.6f").encode("utf-8-sig"))
         z.writestr("unit.txt",unit_data)
