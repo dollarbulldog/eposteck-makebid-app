@@ -16,6 +16,8 @@ import httpx
 from datetime import datetime
 from engine import ROOT, ITEMS, RATES, WEIGHTS, project, units, prepare, trucks, estimate, number
 from nas_ui import select_nas
+from nas_bridge_client import NASBridge
+from pricing_reference import make_reference, save_reference, read_reference, reference_bytes, filename as reference_filename
 from pricing_scenarios import compare, negotiate, reply_preview
 
 example = "Demo project"
@@ -324,8 +326,32 @@ if nas_mode:
             st.caption("Review the Unit prices tab and freight calculation before approving. Other advanced settings are in the sidebar.")
             confirmed=st.checkbox("I confirm the current unit prices, labor, freight, scope and profit targets.")
             approve_rates=st.form_submit_button("Confirm pricing inputs")
+        reference = None
         if approve_rates and confirmed:
-            st.session_state["confirmed_pricing_inputs"]=confirmation_key
+            try:
+                reference = make_reference(intake["code"],name,intake,unit_data,rate_hash,rate_origin,
+                                           [story_buildings[story] for story in stories],transport)
+                if linked_request:
+                    save_reference(NASBridge(st.secrets["nas_bridge"]),st.query_params["approval"],
+                                   intake["code"],st.session_state["nas_received_job"],reference)
+                st.session_state["approved_reference_"+confirmation_key] = reference
+                st.session_state["confirmed_pricing_inputs"]=confirmation_key
+            except Exception:
+                st.error("Could not prepare the approved reference. Please retry the confirmation.")
+        reference = reference or st.session_state.get("approved_reference_"+confirmation_key)
+        if reference is None and linked_request:
+            try:
+                reference=read_reference(NASBridge(st.secrets["nas_bridge"]),st.query_params["approval"],
+                                         intake["code"],st.session_state["nas_received_job"])
+            except Exception:
+                st.warning("Unable to retrieve the latest approved pricing reference.")
+        if reference:
+            st.caption("Approved rate reference for this request. NAS archive upload is separate; this file does not approve a quotation.")
+            st.write(f"Confirmed on {reference['approved_at_ict']} · Project {reference['project_code']}")
+            st.download_button("Download approved rate reference · JSON",reference_bytes(reference),
+                               reference_filename(reference),mime="application/json",key="reference_download")
+            st.download_button("Download approved unit.txt",reference["unit_txt"].encode("utf-8"),
+                               "unit.txt",key="reference_unit_download")
     if st.session_state.get("confirmed_pricing_inputs")!=confirmation_key:
         pause("Review and confirm the pricing inputs. Any changed price requires a new confirmation.")
 clicked = run_slot.button("Run proposal",type="primary",width="stretch",key="run_proposal")
