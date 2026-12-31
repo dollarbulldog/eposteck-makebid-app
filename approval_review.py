@@ -79,6 +79,39 @@ def approve_reply(bridge,review,choices,draft):
     signed_put(bridge,key("final-approval",review["approval_id"],"json"),receipt)
     return receipt
 
+
+def render_synthetic_archive(st,bridge,saved):
+    """Pilot-only archive controls; never send a message to ClickUp."""
+    from archive_client import queue_archive, archive_status
+    if saved.get("project_code")!="00000" or saved.get("synthetic_test") is not True:
+        return
+    st.subheader("NAS archive · synthetic test only")
+    st.caption("Save the approved reference and client-safe audit on NAS. BOM and area files remain read-only.")
+    update_unit=st.checkbox("Update synthetic unit.txt to approved rates (backup if changed)",
+                            value=False,key="archive_unit_"+saved["final_approval_id"])
+    aid=hashlib.sha256((saved["final_approval_id"]+"|"+str(update_unit)).encode()).hexdigest()[:32]
+    try:
+        status=archive_status(bridge,aid)
+        if status is not None:
+            st.success("Verified NAS archive complete")
+            st.caption(status["reference_file"]+" · "+status["audit_file"])
+            st.dataframe(pd_archive_rows(status),hide_index=True,width="stretch")
+            return
+        pending=exists(bridge.s3,bridge.bucket,key("archive-requests",aid,"json"))
+        if pending:
+            st.info("Archive request submitted. Check again after the NAS worker has processed it.")
+            st.button("Refresh NAS archive status",key="archive_refresh_"+aid)
+        elif st.button("Archive approved synthetic quotation",key="archive_submit_"+aid):
+            queue_archive(bridge,saved,update_unit)
+            st.success("Archive requested. Refresh after about 30 seconds.")
+    except Exception:
+        st.error("Archive could not be verified. The quote and original source files are unchanged by this page.")
+
+def pd_archive_rows(status):
+    import pandas as pd
+    return pd.DataFrame([{"Unit file":r["path"],"Status":r["status"],"Backup":r.get("backup") or "—"}
+                         for r in status.get("unit_updates",[])])
+
 def render_reply(st,bridge,approval,code):
     import pandas as pd
     st.title("Final approval · Project "+(code if CODE.fullmatch(code) else "—"))
@@ -107,6 +140,8 @@ def render_reply(st,bridge,approval,code):
                 st.caption("Saved receipt: "+saved["final_approval_id"]+" · "+str(saved["approved_at"]))
                 with st.expander("Saved approved reply · exact text",expanded=True):
                     st.markdown(saved["exact_draft"])
+                if code=="00000":
+                    render_synthetic_archive(st,bridge,saved)
     except Exception:st.warning("Approval receipt could not be checked.")
     st.subheader("Choose GD profit target")
     buildings=[row["Building"] for row in review["variants"][0]["buildings"]]
