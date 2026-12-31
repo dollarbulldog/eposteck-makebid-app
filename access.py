@@ -42,8 +42,15 @@ def require_owner():
         st.space("large")
         with st.container(width=460,border=True):
             st.caption("POSTECK   /   PRIVATE WORKSPACE")
-            st.title("MakeBid")
-            st.write("Sign in with the authorized Google account to open the proposal engine.")
+            code = st.query_params.get("code", "")
+            is_request = bool(st.query_params.get("approval")) and len(code) == 5 and code.isascii() and code.isdigit()
+            st.title(f"Price request · Project {code}" if is_request else "MakeBid")
+            if is_request:
+                if code == "00000":
+                    st.info("PRIVATE TEST · Synthetic project only.")
+                st.write("Sign in with your authorized Google account. If sign-in returns you to the MakeBid home screen, reopen the original request link to edit and approve this project.")
+            else:
+                st.write("Sign in with the authorized Google account to open the proposal engine.")
             if not ready:
                 st.info("Google sign-in setup is pending. Project data is locked.")
                 st.button("Sign in with Google",disabled=True,width="stretch")
