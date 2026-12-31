@@ -20,7 +20,7 @@ from engine import ROOT, ITEMS, RATES, WEIGHTS, project, units, prepare, trucks,
 from nas_ui import select_nas
 from nas_bridge_client import NASBridge
 from pricing_reference import make_reference, save_reference, read_reference, reference_bytes, filename as reference_filename
-from pricing_scenarios import compare, negotiate, reply_preview, helix_charge_per_m2
+from pricing_scenarios import compare, negotiate, reply_preview, helix_charge_per_m2, floor_profit_rows
 from approval_review import publish_review, review_link, render_reply
 
 if st.query_params.get("stage") == "reply":
@@ -307,7 +307,7 @@ with st.container(border=True):
                 st.dataframe(pd.DataFrame(plan).round(2),hide_index=True,width="stretch")
     else:
         st.info(f"Saved freight ฿{freight:,.2f}/story is treated as already adjusted. No additional diesel charge.")
-summary,editor,storytab,calc = st.tabs(["Proposal","Unit prices","Story costs","GD & assumptions"])
+summary,editor,storytab,calc = st.tabs(["Proposal","Unit prices","Floor BOM","GD & assumptions"])
 with editor:
     st.info(f"Starting cost basis: {rate_origin} · 23 material rates, freight ฿{base[23]:,.2f}/story and labor ฿{base[24]:,.2f}/kg strand.")
     if st.button("Reset all prices to the loaded unit.txt", key="reset_button_"+rate_context):
@@ -410,6 +410,11 @@ with header:
         st.warning("A used material, freight or applicable labor rate is zero. Review cost inputs.")
 with summary:
     a,b = st.columns([3,2])
+    chart_slot=b.container()
+    floor_rows=[{"Floor":str(story_labels.get(r["Story"],r["Story"])),"Building":story_buildings.get(r["Story"],"Project"),
+                 "Area m²":r["Area m²"],"Cost THB":r["Cost"]} for r in details]
+    chart_prices={r["Building"]:quote for r in floor_rows}
+    chart_basis="Average project quotation"
     parts = [df[k].sum() for k in ["Materials","Labor","Freight"]]+[cost,revenue,profit]
     breakdown = pd.DataFrame({"Component":["Materials","Labor","Freight","Total cost","Bid","Profit"],"THB":parts,
                               "THB/m²":[x/area for x in parts],"THB/kg strand":[x/kg for x in parts]})
@@ -422,11 +427,7 @@ with summary:
         st.dataframe(bdf.round(2),hide_index=True,width="stretch")
     a.subheader("Cost breakdown")
     a.dataframe(breakdown.round(2),hide_index=True,width="stretch")
-    b.subheader("Profit by story · THB")
-    b.bar_chart(df.set_index("Story")["Profit"],height=235,color="#108477")
-    losses = df.loc[df.Profit<0,"Story"].tolist()
-    if losses:
-        st.warning("Below cost at the common rate · stories " + ", ".join(map(str,losses)))
+
     pct = f"{profit/revenue:.2%}" if revenue else "—"
     helix_cost = float(df["Helix cost"].sum())
     st.write(f"Margin **{pct}** · Material weight **{materials['Weight kg'].sum():,.1f} kg**")
@@ -462,7 +463,7 @@ with summary:
                 if not approved_ref:
                     raise ValueError("Current reference must be confirmed in this session")
                 publish_review(NASBridge(st.secrets["nas_bridge"]),st.query_params["approval"],
-                               intake["code"],st.session_state["nas_received_job"],approved_ref,variants)
+                               intake["code"],st.session_state["nas_received_job"],approved_ref,variants,floor_rows=floor_rows)
                 st.link_button("Open final reply approval page",review_link(st.query_params["approval"],intake["code"]),type="primary",width="stretch")
                 st.caption("Review your selected scenario, optionally revise selling rates, and approve the exact reply. Nothing is sent from this page.")
             except Exception:
@@ -475,18 +476,29 @@ with summary:
         if scenario_selection.selection.rows:
             goal=variants[scenario_selection.selection.rows[0]]["target"]
             selected_variant=next(v for v in variants if v["target"]==goal)
+            chart_prices={r["Building"]:r["Quote/m²"] for r in selected_variant["buildings"]}
+            chart_basis=f"Selected ฿{goal:g}/kg scenario · average building quotes"
             st.caption("Proposed ClickUp table preview — still requires your explicit approval.")
             st.dataframe(pd.DataFrame(reply_preview(selected_variant["buildings"])).round(2),hide_index=True)
             if st.checkbox("Compare a negotiated price"):
                 prices={r["Building"]:st.number_input(f"Negotiated THB/m² · {r['Building']}",min_value=0.0,value=float(r["Quote/m²"]),key=f"nego_{i}_{goal}") for i,r in enumerate(selected_variant["buildings"])}
                 revised=negotiate(selected_variant["buildings"],prices)
+                chart_prices=prices
+                chart_basis="Negotiated building-average prices"
                 st.dataframe(pd.DataFrame(revised).round(2),hide_index=True,width="stretch")
                 st.caption("The original scenario remains unchanged; revised prices need a separate approval.")
+    with chart_slot:
+        st.subheader("Profit by floor · THB")
+        st.caption(chart_basis+" · no separate floor selling prices")
+        floor_profit=pd.DataFrame(floor_profit_rows(floor_rows,chart_prices))
+        st.bar_chart(floor_profit.set_index("Floor")["Profit THB"],height=260,color="#108477")
+        losses=floor_profit.loc[floor_profit["Profit THB"]<0,"Floor"].tolist()
+        if losses:st.warning("Below cost at the average rate: "+", ".join(losses))
     info = {"Project":name,"Project type":project_type or "","Starting cost basis":rate_origin,"Unit.txt SHA256":rate_hash,"Tier":tier,"Destination":route,"Scope":scope,"Area m²":area,"Strand kg":kg,"Target THB/kg":target,
             "Method":policy,"Exact THB/m²":exact,"Quote THB/m²":quote,"Margin":pct,"Reference margin %":margin,**transport}
     out = io.BytesIO()
     with zipfile.ZipFile(out,"w",zipfile.ZIP_DEFLATED) as z:
-        for filename,frame in [("proposal",pd.DataFrame([info])),("costs",breakdown),("stories",df),("summary",materials),("tiers",scenarios)]:
+        for filename,frame in [("proposal",pd.DataFrame([info])),("costs",breakdown),("floor_profit",floor_profit),("summary",materials),("tiers",scenarios)]:
             if filename=="proposal" and name.lstrip().startswith(("=","+","-","@")):
                 frame.at[0,"Project"]="'"+name
             z.writestr(filename+".csv",frame.to_csv(index=False,float_format="%.6f").encode("utf-8-sig"))
@@ -498,13 +510,12 @@ with summary:
         z.writestr("unit.txt",unit_data)
     st.download_button("Download internal estimate · ZIP",out.getvalue(),"MakeBid.zip",type="primary",disabled=blocked)
 with storytab:
-    st.caption(f"Suggested/m² uses {margin}% margin. Quote/m² applies one selling rate to all selected stories.")
-    st.dataframe(df.round(2),hide_index=True,width="stretch")
+    st.caption("Review take-off quantities only. Selling prices are calculated from total costs and target profit for each building or project, not individual floors.")
     s = st.selectbox("Review bill of materials",list(stories),format_func=lambda x:story_labels.get(x,str(x)))
     st.dataframe(pd.DataFrame({"Material":table.Material,"CSV":raw[s][1]+[None],"Priced":stories[s][1],"Unit":table.Unit,
                                "THB":[x*y for x,y in zip(stories[s][1],rates)]}),hide_index=True)
 with calc:
-    st.write("GD starts at strand density × 50 rounded to ฿5. Each step adjusts the price using actual minus target profit/kg. The exact rate is (cost + target × strand kg) / area.")
+    st.write("VBA/GD calculates one average price for the total selected area (or each building), never separate floor selling prices. GD starts at strand density × 50 rounded to ฿5. Each step adjusts the price using actual minus target profit/kg. The exact rate is (cost + target × strand kg) / area.")
     st.line_chart(pd.DataFrame(trace,columns=["Price","Profit/kg"])[["Profit/kg"]].assign(Target=target))
     st.write("Quantities round to whole units, ties to even. Ducts combine in pairs (75 + 60 and 47 + 42), each rounded up to 6 m lengths. Bar chairs use 5% of rounded strand kg.")
     st.write("Truck counts use strand alone per dispatch. Up to 6,000 kg uses a 6-wheel trip. Larger loads use 11,500 kg trucks plus any remainder. Proportional freight uses current diesel / 29.94. Legacy Excel VBA uses 1.01 / 0.89 × (1.01 + 0.03 × (fuel − 34)).")
