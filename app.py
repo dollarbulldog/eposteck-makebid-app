@@ -11,7 +11,7 @@ st.set_page_config(page_title="POSTECK · MakeBid", layout="wide")
 # Keep the Streamlit app private and restrict viewers to the authorized owner; native hosting authentication is the active access control.
 
 from engine import TIERS, tier_target
-from engine import deliveries
+from engine import deliveries, solve
 import rate_store
 import diesel
 import httpx
@@ -20,7 +20,7 @@ from engine import ROOT, ITEMS, RATES, WEIGHTS, project, units, prepare, trucks,
 from nas_ui import select_nas
 from nas_bridge_client import NASBridge
 from pricing_reference import make_reference, save_reference, read_reference, reference_bytes, filename as reference_filename
-from pricing_scenarios import compare, negotiate, reply_preview, helix_charge_per_m2, floor_profit_rows
+from pricing_scenarios import compare, negotiate, reply_preview, helix_charge_per_m2, floor_profit_rows, gd_split_rate, compact_reply_rows
 from approval_review import publish_review, review_link, render_reply
 
 if st.query_params.get("stage") == "reply":
@@ -241,21 +241,7 @@ with st.sidebar:
         st.write(f"**฿{freight:,.2f}** per story")
     st.subheader("Pricing")
     kg = sum(q[0] for a,q in stories.values())
-    tier = st.selectbox("Project tier · THB/kg", TIERS,index=2)
-    value = 9.
-    if tier == TIERS[3]:
-        value = st.number_input("Favorable target ฿/kg",8.,10.,9.,.25)
-    elif tier == TIERS[4]:
-        value = st.number_input("Tiny project minimum ฿/kg",10.01,value=10.01,step=.5)
-        st.caption("Minimum profit ฿50,000 across selected stories.")
-    elif tier == TIERS[5]:
-        value = st.number_input("Monthly volume incl. project (assumed tonnes)",0.,value=100.)
-    elif tier == TIERS[6]:
-        value = st.number_input("Custom target ฿/kg",5.,value=7.,step=.25)
-    target = tier_target(tier,kg,value)
-    st.caption(f"Required profit ฿{kg*target:,.2f} · ฿{target:,.3f}/kg")
     scenario_text = ", ".join(map(str,intake["targets"])) if nas_mode else st.text_input("Comparison targets · THB/kg", "5, 6, 7, 8, 9, 10")
-    independent_scenarios = nas_mode and st.checkbox("Compare individually priced buildings",value=True)
     project_type = intake["project_type"] if nas_mode else None
     if nas_mode and project_type is None:
         pause("Confirm whether this project is for bidding or construction.")
@@ -265,9 +251,31 @@ with st.sidebar:
             raise ValueError
     except ValueError:
         pause("Enter 1–8 comma-separated comparison targets between 5 and 1000 THB/kg.")
-    policy = st.selectbox("Quote method",["GD · round up to ฿5","GD · nearest ฿5","Manual"])
-    manual = st.number_input("Quote ฿ / m²",0.,value=350.) if policy=="Manual" else None
-    margin = st.selectbox("Story reference margin (%)",[15,20,25,30,35],index=2)
+    independent_scenarios = nas_mode
+    if nas_mode:
+        tier=TIERS[6]
+        value=target=scenario_targets[0]
+        policy="GD · round up to ฿5"
+        manual=None
+        margin=25
+        st.caption("GD profit targets: "+", ".join(f"฿{x:g}/kg" for x in scenario_targets)+". Each building is calculated over its full area. At final approval choose one target for all, or a different target for each building.")
+    else:
+        tier = st.selectbox("Project tier · THB/kg", TIERS,index=2)
+        value = 9.
+        if tier == TIERS[3]:
+            value = st.number_input("Favorable target ฿/kg",8.,10.,9.,.25)
+        elif tier == TIERS[4]:
+            value = st.number_input("Tiny project minimum ฿/kg",10.01,value=10.01,step=.5)
+            st.caption("Minimum profit ฿50,000 across selected stories.")
+        elif tier == TIERS[5]:
+            value = st.number_input("Monthly volume incl. project (assumed tonnes)",0.,value=100.)
+        elif tier == TIERS[6]:
+            value = st.number_input("Custom target ฿/kg",5.,value=7.,step=.25)
+        target = tier_target(tier,kg,value)
+        st.caption(f"Required profit ฿{kg*target:,.2f} · ฿{target:,.3f}/kg")
+        policy = st.selectbox("Quote method",["GD · round up to ฿5","GD · nearest ฿5","Manual"])
+        manual = st.number_input("Quote ฿ / m²",0.,value=350.) if policy=="Manual" else None
+        margin = st.selectbox("Story reference margin (%)",[15,20,25,30,35],index=2)
 
 heading.subheader(name)
 area = sum(a for a,q in stories.values())
@@ -386,6 +394,12 @@ if not clicked and current != previous:
     st.stop()
 st.session_state.priced_inputs = current
 details, exact, trace = estimate(stories,rates,freight,labor if scope=="All work" else 0.,target,margin/100,manual,"nearest" in policy)
+if nas_mode:
+    # Use the existing GD engine on each complete building, not on individual floors.
+    building_stories={b:{story:values for story,values in stories.items() if story_buildings[story]==b} for b in dict.fromkeys(story_buildings[story] for story in stories)}
+    original_details=details
+    gd_prices={goal:{b:gd_split_rate([r for r in original_details if r["Story"] in group],goal,solve,helix_uplift) for b,group in building_stories.items()} for goal in scenario_targets}
+    details=sorted([row for b,group in building_stories.items() for row in estimate(group,rates,freight,labor if scope=="All work" else 0.,target,manual=gd_prices[target][b])[0]],key=lambda r:r["Story"])
 df = pd.DataFrame(details)
 if nas_mode:
     df["Building"] = df["Story"].map(story_buildings)
@@ -397,10 +411,12 @@ materials["Amount THB"] = materials.Quantity*materials["THB/unit"]
 materials["kg/unit"] = WEIGHTS
 materials["Weight kg"] = materials.Quantity*materials["kg/unit"]
 with header:
-    for c,(label,metric_value) in zip(st.columns(4),[
-        ("Quote / m²",f"฿{quote:,.2f}"),("Total bid",f"฿{revenue:,.2f}"),("Profit",f"฿{profit:,.2f}"),("Profit / kg",f"฿{profit/kg:.2f}")]):
+    metrics=[("Total bid",f"฿{revenue:,.2f}"),("Profit",f"฿{profit:,.2f}"),("Profit / kg",f"฿{profit/kg:.2f}")]
+    if not nas_mode:metrics.insert(0,("Quote / m²",f"฿{quote:,.2f}"))
+    for c,(label,metric_value) in zip(st.columns(len(metrics)),metrics):
         c.metric(label,metric_value,border=True)
-    st.caption(f"Target ฿{target:.2f}/kg   ·   Unrounded rate ฿{exact:.4f}/m²   ·   Break-even ฿{cost/area:,.2f}/m²")
+    if nas_mode:st.caption(f"Preview of first GD target ฿{target:g}/kg. Each building is quoted individually.")
+    else:st.caption(f"Target ฿{target:.2f}/kg   ·   Unrounded rate ฿{exact:.4f}/m²   ·   Break-even ฿{cost/area:,.2f}/m²")
     blocked = profit < 5*kg-1e-7 or (tier==TIERS[4] and (profit<50000-1e-7 or profit/kg<=10))
     if blocked:
         st.error("Below the ฿5/kg limit or tiny project minimum. Preview only. Raise the quote or use GD round up.")
@@ -413,8 +429,8 @@ with summary:
     chart_slot=b.container()
     floor_rows=[{"Floor":str(story_labels.get(r["Story"],r["Story"])),"Building":story_buildings.get(r["Story"],"Project"),
                  "Area m²":r["Area m²"],"Cost THB":r["Cost"]} for r in details]
-    chart_prices={r["Building"]:quote for r in floor_rows}
-    chart_basis="Average project quotation"
+    chart_prices={story_buildings.get(r["Story"],"Project"):r["Quote/m²"] for r in details}
+    chart_basis="GD building-average quotation · first target" if nas_mode else "Average project quotation"
     parts = [df[k].sum() for k in ["Materials","Labor","Freight"]]+[cost,revenue,profit]
     breakdown = pd.DataFrame({"Component":["Materials","Labor","Freight","Total cost","Bid","Profit"],"THB":parts,
                               "THB/m²":[x/area for x in parts],"THB/kg strand":[x/kg for x in parts]})
@@ -432,13 +448,12 @@ with summary:
     helix_cost = float(df["Helix cost"].sum())
     st.write(f"Margin **{pct}** · Material weight **{materials['Weight kg'].sum():,.1f} kg**")
     st.subheader("Quote breakdown · base + helix")
-    if nas_mode:
-        hgroups=df.groupby("Building")[["Area m²","Helix cost"]].sum()
-        helix_sale=sum(helix_charge_per_m2(row["Helix cost"],row["Area m²"],helix_uplift)*row["Area m²"] for _,row in hgroups.iterrows())
-    else:
+    if not nas_mode:
         helix_sale=helix_charge_per_m2(helix_cost,area,helix_uplift)*area
-    st.metric("THB/m²",f"{quote-helix_sale/area:,.2f} + {helix_sale/area:,.2f} = {quote:,.2f}")
-    st.caption(f"Equivalent THB/kg strand: {(revenue-helix_sale)/kg:,.2f} + {helix_sale/kg:,.2f} = {revenue/kg:,.2f}. Helix component is rounded up, plus ฿{helix_uplift:g}/m²; total selling price and profit are unchanged.")
+        st.metric("THB/m²",f"{quote-helix_sale/area:,.2f} + {helix_sale/area:,.2f} = {quote:,.2f}")
+        st.caption(f"Helix rounded up plus ฿{helix_uplift:g}/m²; total price unchanged.")
+    else:
+        st.caption("Building-level PT and helix quote components are shown in the selected GD proposal only.")
     with st.expander("Material totals and weights"):
         st.dataframe(materials.round(5),hide_index=True)
     comparisons = []
@@ -448,15 +463,15 @@ with summary:
         gain = rate*area-cost
         comparisons.append([label,goal,rate,rate*area,gain,gain/kg])
     scenarios = pd.DataFrame(comparisons,columns=["Tier","Target/kg","Quote/m²","Bid THB","Profit THB","Actual/kg"])
-    with st.expander("Compare requested profit scenarios · rounded up to ฿5/m²",expanded=True):
-        st.dataframe(scenarios.round(2),hide_index=True,width="stretch")
+    if not nas_mode:
+        with st.expander("Compare requested profit scenarios · rounded up to ฿5/m²",expanded=True):
+            st.dataframe(scenarios.round(2),hide_index=True,width="stretch")
     if nas_mode:
-        variants=compare(details,story_buildings,scenario_targets,separate=independent_scenarios,helix_uplift=helix_uplift)
-        variant_rows=[{"Target THB/kg":v["target"],**row} for v in variants for row in v["buildings"]+[v["total"]]]
-        st.subheader("Private building scenarios")
-        st.caption("All alternatives use the same verified cost basis. Profit and cost remain private.")
-        st.dataframe(pd.DataFrame(variant_rows).round(2),hide_index=True,width="stretch")
-        st.caption("Base quote plus helix component is shown per m² and per kg of strand. Helix is rounded up plus the selected allowance; no extra charge is added to the total.")
+        variants=compare(details,story_buildings,scenario_targets,separate=True,helix_uplift=helix_uplift,gd_prices=gd_prices)
+        variant_rows=[{"Target THB/kg":v["target"],**row} for v in variants for row in v["buildings"]]
+        project_scenarios=[{"Target THB/kg":v["target"],"Area m²":v["total"]["Area m²"],"Bid THB":v["total"]["Bid THB"],"Profit THB":v["total"]["Profit THB"],"Profit THB/kg":v["total"]["Profit THB/kg"]} for v in variants]
+        st.subheader("GD scenarios · choose one target")
+        st.caption("Each building uses its entire area and cost basis; each building receives a distinct average quotation. Only combined project profit and total sales are shown privately.")
         if linked_request:
             try:
                 approved_ref=st.session_state.get("approved_reference_"+confirmation_key)
@@ -465,13 +480,11 @@ with summary:
                 publish_review(NASBridge(st.secrets["nas_bridge"]),st.query_params["approval"],
                                intake["code"],st.session_state["nas_received_job"],approved_ref,variants,floor_rows=floor_rows)
                 st.link_button("Open final reply approval page",review_link(st.query_params["approval"],intake["code"]),type="primary",width="stretch")
-                st.caption("Review your selected scenario, optionally revise selling rates, and approve the exact reply. Nothing is sent from this page.")
+                st.caption("Select GD targets for the buildings and approve them together. Nothing is sent from this page.")
             except Exception:
                 st.warning("The final review page could not be published. Confirm the current pricing inputs and run the proposal again.")
-        st.caption("Tap a scenario row to view the average building quote and negotiation controls.")
-        scenario_selection=st.dataframe(pd.DataFrame([{"Target THB/kg":v["target"],"PT work THB/m²":v["total"]["Base quote/m²"],
-                        "Helix THB/m²":v["total"]["Helix component/m²"],"Total THB/m²":v["total"]["Quote/m²"],
-                        "Total bid THB":v["total"]["Bid THB"],"Profit THB":v["total"]["Profit THB"]} for v in variants]).round(2),
+        st.caption("Tap a scenario row to view the compact average building proposal.")
+        scenario_selection=st.dataframe(pd.DataFrame([{"Target THB/kg":v["target"],"Total bid THB":v["total"]["Bid THB"],"Profit THB":v["total"]["Profit THB"],"Actual profit THB/kg":v["total"]["Profit THB/kg"]} for v in variants]).round(2),
                         hide_index=True,width="stretch",on_select="rerun",selection_mode="single-row",key="choose_scenario_"+rate_context)
         if scenario_selection.selection.rows:
             goal=variants[scenario_selection.selection.rows[0]]["target"]
@@ -479,14 +492,7 @@ with summary:
             chart_prices={r["Building"]:r["Quote/m²"] for r in selected_variant["buildings"]}
             chart_basis=f"Selected ฿{goal:g}/kg scenario · average building quotes"
             st.caption("Proposed ClickUp table preview — still requires your explicit approval.")
-            st.dataframe(pd.DataFrame(reply_preview(selected_variant["buildings"])).round(2),hide_index=True)
-            if st.checkbox("Compare a negotiated price"):
-                prices={r["Building"]:st.number_input(f"Negotiated THB/m² · {r['Building']}",min_value=0.0,value=float(r["Quote/m²"]),key=f"nego_{i}_{goal}") for i,r in enumerate(selected_variant["buildings"])}
-                revised=negotiate(selected_variant["buildings"],prices)
-                chart_prices=prices
-                chart_basis="Negotiated building-average prices"
-                st.dataframe(pd.DataFrame(revised).round(2),hide_index=True,width="stretch")
-                st.caption("The original scenario remains unchanged; revised prices need a separate approval.")
+            st.dataframe(pd.DataFrame(compact_reply_rows(selected_variant["buildings"])).round(2),hide_index=True)
     with chart_slot:
         st.subheader("Profit by floor · THB")
         st.caption(chart_basis+" · no separate floor selling prices")
@@ -495,16 +501,17 @@ with summary:
         losses=floor_profit.loc[floor_profit["Profit THB"]<0,"Floor"].tolist()
         if losses:st.warning("Below cost at the average rate: "+", ".join(losses))
     info = {"Project":name,"Project type":project_type or "","Starting cost basis":rate_origin,"Unit.txt SHA256":rate_hash,"Tier":tier,"Destination":route,"Scope":scope,"Area m²":area,"Strand kg":kg,"Target THB/kg":target,
-            "Method":policy,"Exact THB/m²":exact,"Quote THB/m²":quote,"Margin":pct,"Reference margin %":margin,**transport}
+            "Method":policy,"Exact THB/m²":None if nas_mode else exact,"Quote THB/m²":None if nas_mode else quote,"Margin":pct,"Reference margin %":margin,**transport}
     out = io.BytesIO()
     with zipfile.ZipFile(out,"w",zipfile.ZIP_DEFLATED) as z:
-        for filename,frame in [("proposal",pd.DataFrame([info])),("costs",breakdown),("floor_profit",floor_profit),("summary",materials),("tiers",scenarios)]:
+        for filename,frame in [("proposal",pd.DataFrame([info])),("costs",breakdown),("floor_profit",floor_profit),("summary",materials),("tiers",pd.DataFrame(project_scenarios) if nas_mode else scenarios)]:
             if filename=="proposal" and name.lstrip().startswith(("=","+","-","@")):
                 frame.at[0,"Project"]="'"+name
             z.writestr(filename+".csv",frame.to_csv(index=False,float_format="%.6f").encode("utf-8-sig"))
         if nas_mode:
             z.writestr("buildings.csv",bdf.to_csv(index=False,float_format="%.6f").encode("utf-8-sig"))
             z.writestr("building_scenarios.csv",pd.DataFrame(variant_rows).to_csv(index=False,float_format="%.6f").encode("utf-8-sig"))
+            z.writestr("project_scenarios.csv",pd.DataFrame(project_scenarios).to_csv(index=False,float_format="%.6f").encode("utf-8-sig"))
         if plan:
             z.writestr("deliveries.csv",pd.DataFrame(plan).to_csv(index=False,float_format="%.6f").encode("utf-8-sig"))
         z.writestr("unit.txt",unit_data)
