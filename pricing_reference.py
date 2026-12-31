@@ -7,7 +7,8 @@ ICT = timezone(timedelta(hours=7))
 TRANSPORT_FIELDS = ("Freight source","Diesel source","Diesel basis","Today's diesel THB/L",
                     "Today's diesel source","Checked ICT","Excel form base THB/L","Diesel THB/L",
                     "Diesel ratio","Adjustment","Multiplier","6-wheel rate","10-wheel rate",
-                    "6-wheel trips","10-wheel trips","Adjusted freight THB","Base freight THB")
+                    "6-wheel trips","10-wheel trips","Adjusted freight THB","Base freight THB",
+                    "Combined shipment","Maximum zones","Manual trips","Savings THB")
 
 def make_reference(code, name, intake, unit_data, source_hash, origin, buildings, transport):
     if not CODE.fullmatch(code): raise ValueError("Invalid project code")
