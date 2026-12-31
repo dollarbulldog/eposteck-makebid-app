@@ -8,7 +8,7 @@ TRANSPORT_FIELDS = ("Freight source","Diesel source","Diesel basis","Today's die
                     "Today's diesel source","Checked ICT","Excel form base THB/L","Diesel THB/L",
                     "Diesel ratio","Adjustment","Multiplier","6-wheel rate","10-wheel rate",
                     "6-wheel trips","10-wheel trips","Adjusted freight THB","Base freight THB",
-                    "Combined shipment","Maximum zones","Manual trips","Savings THB","Helix rounding uplift THB/m²","Grouping by building","Freight by building","Freight by floor")
+                    "Combined shipment","Maximum zones","Manual trips","Savings THB","Helix rounding uplift THB/m²","Grouping by building","Freight by building","Freight by floor","Labor basis","Labor source","Labor schedule","Grouting basis","Additional grout THB/kg","Labor by floor","Labor total THB")
 
 def make_reference(code, name, intake, unit_data, source_hash, origin, buildings, transport):
     if not CODE.fullmatch(code): raise ValueError("Invalid project code")
