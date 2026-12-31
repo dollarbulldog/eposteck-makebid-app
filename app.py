@@ -36,7 +36,7 @@ with st.sidebar:
     source_choices = [example, "Upload project"]
     if st.secrets.get("nas_bridge"):
         source_choices.append("NAS project")
-    source = inputs.radio("Project data", source_choices, horizontal=True)
+    source = inputs.radio("Project data", source_choices, index=2 if st.query_params.get("approval") and "NAS project" in source_choices else 0, horizontal=True)
     demo = source == example
     label = "Example · Three stories"
     nas_mode = source == "NAS project"
