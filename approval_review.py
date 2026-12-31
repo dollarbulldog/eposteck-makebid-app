@@ -109,8 +109,10 @@ def render_reply(st,bridge,approval,code):
              value=round(float(r["Quote/m²"]),2),step=5.0,format="%.2f",key=f'final_price_{review["review_id"]}_{goal}_{i}')
             for i,r in enumerate(variant["buildings"])}
     rows=negotiate(variant["buildings"],prices)
-    st.dataframe(pd.DataFrame(rows)[["Building","Area m²","Quote/m²","Bid THB","Profit THB","Profit THB/kg","Change in profit THB"]].round(2),
+    st.dataframe(pd.DataFrame(rows)[["Building","Area m²","Base quote/m²","Helix component/m²","Quote/m²","Bid THB","Profit THB","Profit THB/kg","Change in profit THB"]].round(2),
                  hide_index=True,width="stretch")
+    st.caption("Helix is shown at material cost. Base + helix equals the same total quote; no extra charge is added.")
+    st.dataframe(pd.DataFrame(rows)[["Building","Base quote/kg strand","Helix component/kg strand"]].round(2),hide_index=True,width="stretch")
     total_profit=sum(r["Profit THB"] for r in rows)
     total_kg=sum(r["Strand kg"] for r in rows)
     st.metric("Private estimated project profit",f"฿{total_profit:,.2f}",f"฿{total_profit/total_kg:,.2f}/kg")
