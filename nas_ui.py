@@ -55,7 +55,8 @@ def select_nas(st,parser,pause,locations):
         project_type=st.radio("Project type",types,index=types.index(default.get("project_type",types[0])),horizontal=True)
         scope=st.selectbox("Scope",scopes,index=scopes.index(default.get("scope",scopes[0])))
         targets=st.text_input("Profit targets · THB/kg",", ".join(str(x) for x in default.get("targets",[6,7,8])))
-        rates_basis=st.radio("Unit prices",bases,index=bases.index(default.get("rates_basis",bases[0])))
+        rates_basis=st.radio("Unit prices",bases,index=bases.index(default.get("rates_basis",bases[0])),
+                             format_func=lambda value: "Start from project unit.txt" if value==bases[0] else "Start from project unit.txt and revise rates")
         approved=st.form_submit_button("Approve project lookup",type="primary")
     if approved:
         try:
