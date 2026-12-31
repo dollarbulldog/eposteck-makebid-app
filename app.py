@@ -132,7 +132,11 @@ with st.sidebar:
     if scope != "All work":
         st.caption("Labor excluded." + (" Cement excluded." if scope=="Hardware only" else ""))
     with (transport_panel if linked_request else st.container()):
-        st.subheader("Transportation")
+        st.subheader("Quick pricing inputs")
+        st.caption("Change the four common bidding assumptions here. Other material prices remain in Unit prices.")
+        c1,c2=st.columns(2)
+        strand_rate = c1.number_input("Strand · THB/kg",min_value=0.0,value=base[0],step=0.50,key="strand_"+rate_widget_key)
+        labor = c2.number_input("Labor · THB/kg strand",min_value=0.0,value=base[24],step=0.25,disabled=scope!="All work",key="labor_"+rate_widget_key)
         route = intake["location"] if nas_mode else st.selectbox("Province or Bangkok district",sorted(RATES),index=sorted(RATES).index("Krabi") if demo else None,
                              format_func=lambda s:"Khon Kaen (Khonkan)" if s=="Khonkan" else s)
         mode = st.radio("Freight source",["Truck rates","Saved unit.txt rate"],horizontal=True,
@@ -188,20 +192,29 @@ with st.sidebar:
                      "Diesel THB/L":fuel,"Diesel ratio":fuel/diesel.BASE if fuel is not None else None}
         plan = []
         if mode == "Truck rates":
-            c,d = st.columns(2)
-            r6 = c.number_input("Base ฿ / 6-wheel",0.,value=float(RATES[route]["6"]),key=route+"6")
-            r10 = d.number_input("Base ฿ / 10-wheel",0.,value=float(RATES[route]["10"]),key=route+"10")
-            method = st.selectbox("Diesel adjustment",["Proportional","Legacy Excel VBA"])
+            groups = {}
+            for story,values in stories.items():
+                groups.setdefault(story_buildings.get(story,"Project"),{})[story]=values
+            max_group = max(map(len,groups.values()))
+            combine_requested = st.checkbox("Combine shipments within each building",value=False,
+                                            disabled=max_group<2,key="combine_"+rate_widget_key)
+            combined = bool(combine_requested and max_group>=2)
+            if max_group<2:
+                st.caption("Only one selected floor/zone per building; combined shipment is not applicable.")
+            elif len(groups)>1:
+                st.caption("Grouping is allowed within each building only; no cross-building shipments.")
+            limit = (2 if max_group==2 else st.number_input("Maximum zones per dispatch",2,max_group,2,
+                                                           key="combine_limit_"+rate_widget_key)) if combined else 1
+            with st.expander("Advanced freight rates and adjustment",expanded=False):
+                c,d = st.columns(2)
+                r6 = c.number_input("Base ฿ / 6-wheel",0.,value=float(RATES[route]["6"]),key="truck6_"+route+"_"+rate_widget_key)
+                r10 = d.number_input("Base ฿ / 10-wheel",0.,value=float(RATES[route]["10"]),key="truck10_"+route+"_"+rate_widget_key)
+                method = st.selectbox("Diesel adjustment",["Proportional","Legacy Excel VBA"],key="fuel_adjust_"+rate_widget_key)
             factor = diesel.multiplier(fuel,method=="Legacy Excel VBA")
             if factor <= 0:
                 pause("The selected diesel price gives a non-positive freight adjustment. Check the fuel assumption or adjustment method.")
-            multi_building = len({story_buildings.get(s,"") for s in stories})>1
-            if multi_building:
-                st.caption("Separate floor dispatches across buildings; cross-building grouping is disabled.")
-            combined = not multi_building and len(stories)>1 and st.checkbox("Combine zones in one delivery")
-            limit = st.number_input("Maximum zones per dispatch",2,len(stories),2) if combined else 1
             separate = deliveries(stories,1,r6,r10)
-            plan = deliveries(stories,limit,r6,r10) if combined else separate
+            plan = [batch for group in groups.values() for batch in deliveries(group,limit,r6,r10)] if combined else separate
             baseline = sum(x["Base THB"] for x in separate)*factor
             n6,n10 = (sum(x[k] for x in plan) for k in ["6-wheel trips","10-wheel trips"])
             t6,t10 = n6,n10
@@ -217,12 +230,12 @@ with st.sidebar:
                               "Adjusted 6-wheel THB":r6*factor,"Adjusted 10-wheel THB":r10*factor,
                               "Adjustment":method,"Multiplier":factor,"Base freight THB":raw_total,
                               "Adjusted freight THB":raw_total*factor,"Separate freight THB":baseline,
-                              "Maximum zones":limit,"Manual trips":manual_trips,"Savings THB":baseline-raw_total*factor})
+                              "Maximum zones":limit,"Combined shipment":combined,"Manual trips":manual_trips,"Savings THB":baseline-raw_total*factor})
             st.caption(f"{t6} × 6-wheel · {t10} × 10-wheel. Freight split equally across {len(stories)} stories.")
         else:
             freight = st.number_input("Freight ฿ / story",0.,value=base[23],key="freight_"+rate_widget_key)
             transport.update({"Adjustment":"Already priced · no second adjustment","Adjusted freight THB":freight*len(stories)})
-            st.caption("Destination rates and fuel adjustment are bypassed.")
+            st.caption("Switch to Truck rates above to change the diesel assumption or combine shipments.")
         st.write(f"**฿{freight:,.2f}** per story")
     st.subheader("Pricing")
     kg = sum(q[0] for a,q in stories.values())
@@ -299,12 +312,14 @@ with editor:
         st.session_state[reset_key] = st.session_state.get(reset_key,0)+1
         st.session_state.pop("confirmed_pricing_inputs",None)
         st.rerun()
-    st.write("Edit the **THB/unit** column, commit the cell, then select **Run proposal**.")
-    labor = st.number_input("Labor ฿ / kg strand",0.,value=base[24],disabled=scope!="All work",key="labor_"+rate_widget_key)
+    st.write(f"Quick inputs: strand **฿{strand_rate:,.2f}/kg**, labor **฿{labor:,.2f}/kg**. Edit other material rates below.")
     qty = [sum(col) for col in zip(*(q for a,q in stories.values()))]
     table = pd.DataFrame({"Material":[i[1] for i in ITEMS],"Unit":[i[2] for i in ITEMS],"Quantity":qty,"THB/unit":base[:23]})
-    edited = st.data_editor(table.drop(columns="Quantity"),hide_index=True,width="stretch",disabled=["Material","Unit"],
-        column_config={"THB/unit":st.column_config.NumberColumn(required=True,min_value=0.,format="%.4f")},key="material_rates_"+rate_widget_key)
+    edited_other = st.data_editor(table.iloc[1:].drop(columns="Quantity").reset_index(drop=True),hide_index=True,width="stretch",disabled=["Material","Unit"],
+        column_config={"THB/unit":st.column_config.NumberColumn(required=True,min_value=0.,format="%.4f")},key="other_material_rates_"+rate_widget_key)
+    strand_row = table.iloc[:1].drop(columns="Quantity").copy()
+    strand_row.loc[:,"THB/unit"] = strand_rate
+    edited = pd.concat([strand_row,edited_other],ignore_index=True)
     edited["Quantity"] = qty
     rates = [number(x) for x in edited["THB/unit"]]
     unit_data = ("\n".join(map(str,rates+[freight,labor]))+"\n").encode()
@@ -408,7 +423,11 @@ with summary:
     if losses:
         st.warning("Below cost at the common rate · stories " + ", ".join(map(str,losses)))
     pct = f"{profit/revenue:.2%}" if revenue else "—"
-    st.write(f"Margin **{pct}**   ·   Material weight **{materials['Weight kg'].sum():,.1f} kg**   ·   Helix **฿{sum(materials['Amount THB'][19:21])/area:.2f}/m²**")
+    helix_cost = float(df["Helix cost"].sum())
+    st.write(f"Margin **{pct}** · Material weight **{materials['Weight kg'].sum():,.1f} kg**")
+    st.subheader("Quote breakdown · base + helix")
+    st.metric("THB/m²",f"{quote-helix_cost/area:,.2f} + {helix_cost/area:,.2f} = {quote:,.2f}")
+    st.caption(f"Equivalent THB/kg strand: {(revenue-helix_cost)/kg:,.2f} + {helix_cost/kg:,.2f} = {revenue/kg:,.2f}. Helix is separated at material cost; the total selling price and profit are unchanged.")
     with st.expander("Material totals and weights"):
         st.dataframe(materials.round(5),hide_index=True)
     comparisons = []
@@ -426,6 +445,7 @@ with summary:
         st.subheader("Private building scenarios")
         st.caption("All alternatives use the same verified cost basis. Profit and cost remain private.")
         st.dataframe(pd.DataFrame(variant_rows).round(2),hide_index=True,width="stretch")
+        st.caption("Base quote plus helix component is shown per m² and per kg of strand. Helix is shown at material cost; no extra charge is added to the total.")
         if linked_request:
             try:
                 approved_ref=st.session_state.get("approved_reference_"+confirmation_key)
