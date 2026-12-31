@@ -11,7 +11,7 @@ st.set_page_config(page_title="POSTECK · MakeBid", layout="wide")
 # Keep the Streamlit app private and restrict viewers to the authorized owner; native hosting authentication is the active access control.
 
 from engine import TIERS, tier_target
-from engine import deliveries, solve, plan_building_freight
+from engine import deliveries, solve, plan_building_freight, labor_schedule, LABOR_BANDS
 import rate_store
 import diesel
 import httpx
@@ -21,7 +21,8 @@ from nas_ui import select_nas
 from nas_bridge_client import NASBridge
 from pricing_reference import make_reference, save_reference, read_reference, reference_bytes, filename as reference_filename
 from pricing_scenarios import compare, negotiate, reply_preview, helix_charge_per_m2, floor_profit_rows, gd_split_rate, compact_reply_rows
-from approval_review import publish_review, review_link, render_reply
+from approval_review import publish_review, review_link, render_reply, signed_get, signed_put
+from protocol import key
 
 if st.query_params.get("stage") == "reply":
     render_reply(st,NASBridge(st.secrets["nas_bridge"]),st.query_params.get("approval",""),st.query_params.get("code",""))
@@ -141,6 +142,60 @@ with st.sidebar:
         labor = c2.number_input("Labor · THB/kg strand",min_value=0.0,value=base[24],step=0.25,disabled=scope!="All work",key="labor_"+rate_widget_key)
         route = intake["location"] if nas_mode else st.selectbox("Province or Bangkok district",sorted(RATES),index=sorted(RATES).index("Krabi") if demo else None,
                              format_func=lambda s:"Khon Kaen (Khonkan)" if s=="Khonkan" else s)
+        labor_costs={s:q[0]*labor if scope=="All work" else 0.0 for s,(_,q) in stories.items()}
+        labor_rows=[]; labor_valid=True
+        labor_meta={"Labor basis":"Uniform unit.txt rate" if scope=="All work" else "Labor excluded"}
+        if scope=="All work":
+            # Shared private unapproved suggestions are tied to this exact lookup job.
+            draft=None
+            if linked_request:
+                try:
+                    draft=signed_get(NASBridge(st.secrets["nas_bridge"]),key("labor-draft",st.query_params["approval"],"json"))
+                    if draft and (draft.get("job")!=st.session_state["nas_received_job"] or draft.get("code")!=intake["code"] or draft.get("location")!=route):
+                        draft=None
+                except Exception:
+                    st.warning("Could not load a saved labor suggestion. Review manually.")
+            opts=["Uniform rate (unit.txt)","Floor weight-band schedule"]
+            labor_mode=st.radio("Labor cost basis",opts,index=1 if draft else 0,key="labor_basis_"+rate_widget_key)
+            if labor_mode==opts[1]:
+                version=(draft or {}).get("revision","new")
+                lk=rate_widget_key+"_"+version
+                st.caption("Rates from the private subcontractor table. Each BOM floor/zone is priced independently.")
+                source_note=st.text_input("Labor rate source / location / contractor / row",value=(draft or {}).get("source",""),key="labor_source_"+lk)
+                default_bands=(draft or {}).get("bands",[None]*5)
+                band_rates=[]
+                for i,band in enumerate(LABOR_BANDS):
+                    band_rates.append(st.number_input(band+(" · THB lump sum" if i==0 else " · THB/kg"),min_value=0.,value=default_bands[i],step=0.25,key=f"labor_band_{i}_{lk}"))
+                grout_opts=["Not yet confirmed","Included in listed labor rate","Add separate grout rate"]
+                grout_basis=st.radio("Grouting labor",grout_opts,index=grout_opts.index((draft or {}).get("grout_basis",grout_opts[0])),key="grout_basis_"+lk)
+                grout_rate=st.number_input("Additional grout labor · THB/kg",min_value=0.,value=float((draft or {}).get("grout_rate",0.0)),step=.05,key="grout_rate_"+lk) if grout_basis==grout_opts[2] else 0.
+                try:
+                    labor_costs,labor_rows=labor_schedule(stories,band_rates,grout_rate)
+                except ValueError:
+                    labor_valid=False
+                    st.info("Enter the applicable subcontractor weight-band rates before confirming pricing.")
+                if labor_rows:
+                    for row in labor_rows:row["Floor"]=str(story_labels.get(row["Story"],row["Story"]))
+                    st.dataframe(pd.DataFrame(labor_rows).drop(columns="Story").round(2),hide_index=True,width="stretch")
+                    st.write(f"Total labor: **฿{sum(labor_costs.values()):,.2f}**")
+                # Saving a suggestion does not confirm pricing inputs or approve a quote.
+                if linked_request and st.button("Save labor suggestion for review",key="labor_suggest_"+lk,disabled=not labor_rows or not source_note.strip()):
+                    import uuid
+                    payload={"version":1,"code":intake["code"],"job":st.session_state["nas_received_job"],"location":route,
+                             "source":source_note.strip(),"bands":band_rates,"grout_basis":grout_basis,"grout_rate":grout_rate,"revision":uuid.uuid4().hex}
+                    try:
+                        signed_put(NASBridge(st.secrets["nas_bridge"]),key("labor-draft",st.query_params["approval"],"json"),payload)
+                        st.success("Private labor suggestion saved. Reopen this request to review it; no approval has been recorded.")
+                    except Exception:
+                        st.error("Could not save the labor suggestion.")
+                labor_valid=bool(labor_rows and source_note.strip() and grout_basis!=grout_opts[0])
+                if grout_basis==grout_opts[0]:
+                    st.warning("Confirm whether grouting is included or additional before approving the cost basis.")
+                labor_meta={"Labor basis":"Floor weight-band schedule","Labor source":source_note.strip(),"Labor schedule":band_rates,
+                            "Grouting basis":grout_basis,"Additional grout THB/kg":grout_rate}
+        labor_meta["Labor by floor"]=[{"Floor":str(story_labels.get(s,s)),"THB":c} for s,c in labor_costs.items()]
+        if labor_rows: labor_meta["Labor by floor"]=labor_rows
+        labor_meta["Labor total THB"]=sum(labor_costs.values())
         mode = st.radio("Freight source",["Truck rates","Saved unit.txt rate"],horizontal=True,
                         index=1 if nas_mode or bundled_rates is not None or ratefile is not None else 0,
                         key="freight_source_"+rate_widget_key)
@@ -192,6 +247,7 @@ with st.sidebar:
                      "Checked ICT":checked.isoformat(timespec="seconds"),"Excel form base THB/L":diesel.BASE,
                      "Diesel change %":(fuel/diesel.BASE-1)*100 if fuel is not None else None,
                      "Diesel THB/L":fuel,"Diesel ratio":fuel/diesel.BASE if fuel is not None else None}
+        transport.update(labor_meta)
         plan = []
         if mode == "Truck rates":
             groups = {}
@@ -332,7 +388,7 @@ with editor:
         st.session_state[reset_key] = st.session_state.get(reset_key,0)+1
         st.session_state.pop("confirmed_pricing_inputs",None)
         st.rerun()
-    st.write(f"Quick inputs: strand **฿{strand_rate:,.2f}/kg**, labor **฿{labor:,.2f}/kg**. Edit other material rates below.")
+    st.write(f"Quick inputs: strand **฿{strand_rate:,.2f}/kg**, effective labor **฿{sum(labor_costs.values())/kg:,.2f}/kg**. Edit other material rates below.")
     qty = [sum(col) for col in zip(*(q for a,q in stories.values()))]
     table = pd.DataFrame({"Material":[i[1] for i in ITEMS],"Unit":[i[2] for i in ITEMS],"Quantity":qty,"THB/unit":base[:23]})
     edited_other = st.data_editor(table.iloc[1:].drop(columns="Quantity").reset_index(drop=True),hide_index=True,width="stretch",disabled=["Material","Unit"],
@@ -346,8 +402,9 @@ with editor:
                                  help="For a nonzero helix cost, first round up to the next whole THB/m², then add this allowance. No charge if no helix.")
     transport["Helix rounding uplift THB/m²"]=helix_uplift
     unit_freight=base[23] if mode=="Truck rates" else freight
-    unit_data = ("\n".join(map(str,rates+[unit_freight,labor]))+"\n").encode()
-    st.caption("Line 24 retains the saved per-floor freight rate when using truck calculations. The approved reference records the actual freight allocated to each floor.")
+    unit_labor=base[24] if labor_meta["Labor basis"]=="Floor weight-band schedule" else labor
+    unit_data = ("\n".join(map(str,rates+[unit_freight,unit_labor]))+"\n").encode()
+    st.caption("Line 24 retains the saved per-floor freight rate when using truck calculations. The approved reference records actual freight and labor by floor; line 25 retains the uniform labor reference when using bands.")
     a,b,c = st.columns(3)
     if a.button("Overwrite saved unit.txt" if saved else "Save as default unit.txt",
                 type="primary",key="save_rates",width="stretch"):
@@ -363,6 +420,8 @@ with editor:
     st.caption("Download to keep a permanent copy or replace the file on your computer via Save As. Cloud defaults can reset on redeploy or restart.")
 current = (name,source,raw,story_labels,span,scope,route,rate_context,rates,labor,freight,tier,target,value,policy,manual,margin,scenario_targets,independent_scenarios,project_type,
            checked.date(),{k:v for k,v in transport.items() if k!="Checked ICT"})
+if not labor_valid:
+    pause("Complete and review the subcontractor labor schedule before confirming pricing inputs.")
 if nas_mode:
     confirmation_key=hashlib.sha256(repr(current).encode()).hexdigest()[:24]
     with (st.container(border=True) if linked_request else st.sidebar):
@@ -404,13 +463,13 @@ if not clicked and current != previous:
                 else "Inputs changed. Select Run proposal to refresh the quote and downloads.")
     st.stop()
 st.session_state.priced_inputs = current
-details, exact, trace = estimate(stories,rates,freight_by_story,labor if scope=="All work" else 0.,target,margin/100,manual,"nearest" in policy)
+details, exact, trace = estimate(stories,rates,freight_by_story,labor_costs,target,margin/100,manual,"nearest" in policy)
 if nas_mode:
     # Use the existing GD engine on each complete building, not on individual floors.
     building_stories={b:{story:values for story,values in stories.items() if story_buildings[story]==b} for b in dict.fromkeys(story_buildings[story] for story in stories)}
     original_details=details
     gd_prices={goal:{b:gd_split_rate([r for r in original_details if r["Story"] in group],goal,solve,helix_uplift) for b,group in building_stories.items()} for goal in scenario_targets}
-    details=sorted([row for b,group in building_stories.items() for row in estimate(group,rates,freight_by_story,labor if scope=="All work" else 0.,target,manual=gd_prices[target][b])[0]],key=lambda r:r["Story"])
+    details=sorted([row for b,group in building_stories.items() for row in estimate(group,rates,freight_by_story,labor_costs,target,manual=gd_prices[target][b])[0]],key=lambda r:r["Story"])
 df = pd.DataFrame(details)
 if nas_mode:
     df["Building"] = df["Story"].map(story_buildings)
@@ -433,7 +492,7 @@ with header:
         st.error("Below the ฿5/kg limit or tiny project minimum. Preview only. Raise the quote or use GD round up.")
     elif profit/kg < target-1e-8:
         st.warning(f"Below target by ฿{target*kg-profit:,.2f} at the selected price.")
-    if any(x and not y for x,y in zip(qty,rates)) or not freight or (scope=="All work" and not labor):
+    if any(x and not y for x,y in zip(qty,rates)) or not freight or (scope=="All work" and not all(labor_costs.values())):
         st.warning("A used material, freight or applicable labor rate is zero. Review cost inputs.")
 with summary:
     a,b = st.columns([3,2])
@@ -470,7 +529,7 @@ with summary:
     comparisons = []
     for goal in scenario_targets:
         label = f"Target {goal:g} THB/kg"
-        rate = estimate(stories,rates,freight_by_story,labor if scope=="All work" else 0.,goal)[0][0]["Quote/m²"]
+        rate = estimate(stories,rates,freight_by_story,labor_costs,goal)[0][0]["Quote/m²"]
         gain = rate*area-cost
         comparisons.append([label,goal,rate,rate*area,gain,gain/kg])
     scenarios = pd.DataFrame(comparisons,columns=["Tier","Target/kg","Quote/m²","Bid THB","Profit THB","Actual/kg"])
@@ -523,6 +582,7 @@ with summary:
             z.writestr("buildings.csv",bdf.to_csv(index=False,float_format="%.6f").encode("utf-8-sig"))
             z.writestr("building_scenarios.csv",pd.DataFrame(variant_rows).to_csv(index=False,float_format="%.6f").encode("utf-8-sig"))
             z.writestr("project_scenarios.csv",pd.DataFrame(project_scenarios).to_csv(index=False,float_format="%.6f").encode("utf-8-sig"))
+        z.writestr("labor_by_floor.csv",pd.DataFrame(transport["Labor by floor"]).to_csv(index=False,float_format="%.6f").encode("utf-8-sig"))
         z.writestr("freight_by_floor.csv",pd.DataFrame(transport["Freight by floor"]).to_csv(index=False,float_format="%.6f").encode("utf-8-sig"))
         if mode=="Truck rates":
             z.writestr("freight_by_building.csv",pd.DataFrame(building_freight).to_csv(index=False,float_format="%.6f").encode("utf-8-sig"))
