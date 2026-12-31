@@ -21,10 +21,21 @@ example = "Demo project"
 previous = st.session_state.pop("priced_inputs",None)
 st.caption("POSTECK    /    PRESTRESSING    /    INTERNAL ESTIMATE")
 heading, action = st.columns([3,1],vertical_alignment="center")
-heading.title("MakeBid")
+linked_request = bool(st.query_params.get("approval") or st.query_params.get("code"))
+request_code = st.query_params.get("code", "")
+if linked_request:
+    heading.title("Price request · Project " + (request_code if len(request_code) == 5 and request_code.isascii() and request_code.isdigit() else "—"))
+    if request_code == "00000":
+        st.info("PRIVATE TEST · Synthetic project only. No ClickUp message will be sent.")
+    st.caption("Review the request, edit the fields, and approve the project lookup. No quotation will be sent.")
+else:
+    heading.title("MakeBid")
 run_slot = action.empty()
-run_slot.button("Run proposal", type="primary", width="stretch", disabled=True, key="waiting")
+if not linked_request:
+    run_slot.button("Run proposal", type="primary", width="stretch", disabled=True, key="waiting")
 inputs = st.container()
+# Keep request controls in the mobile-visible main page, not the collapsed sidebar.
+request_form = st.container(border=True) if linked_request else None
 status = st.empty()
 
 def pause(message):
@@ -36,7 +47,12 @@ with st.sidebar:
     source_choices = [example, "Upload project"]
     if st.secrets.get("nas_bridge"):
         source_choices.append("NAS project")
-    source = inputs.radio("Project data", source_choices, index=2 if st.query_params.get("approval") and "NAS project" in source_choices else 0, horizontal=True)
+    if linked_request:
+        if "NAS project" not in source_choices:
+            pause("The private NAS connector is not available. Please contact the administrator.")
+        source = "NAS project"
+    else:
+        source = inputs.radio("Project data", source_choices, horizontal=True)
     demo = source == example
     label = "Example · Three stories"
     nas_mode = source == "NAS project"
@@ -50,7 +66,11 @@ with st.sidebar:
             from demo import demo_files
             files = demo_files(ITEMS)
         elif nas_mode:
-            name, (raw, story_labels, story_buildings, bundled_rates), intake = select_nas(st, project, pause, sorted(RATES))
+            if linked_request:
+                with request_form:
+                    name, (raw, story_labels, story_buildings, bundled_rates), intake = select_nas(st, project, pause, sorted(RATES))
+            else:
+                name, (raw, story_labels, story_buildings, bundled_rates), intake = select_nas(st, project, pause, sorted(RATES))
         else:
             uploads = inputs.file_uploader("Select area.txt and all N-bom.csv files together",
                                            ["csv","txt"], accept_multiple_files=True,
@@ -249,9 +269,9 @@ current = (name,source,raw,story_labels,span,scope,route,rates,labor,freight,tie
 if nas_mode:
     import hashlib
     confirmation_key=hashlib.sha256(repr(current).encode()).hexdigest()[:24]
-    with st.sidebar:
+    with (st.container(border=True) if linked_request else st.sidebar):
         with st.form("rate_approval_"+confirmation_key):
-            st.caption("Review the Unit prices tab and freight calculation before approving.")
+            st.caption("Review the Unit prices tab and freight calculation before approving. Transportation and other advanced settings are in the sidebar.")
             confirmed=st.checkbox("I confirm the current unit prices, labor, freight, scope and profit targets.")
             approve_rates=st.form_submit_button("Confirm pricing inputs")
         if approve_rates and confirmed:
