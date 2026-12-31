@@ -218,13 +218,44 @@ def solve(cost, area, kg, target):
     return exact, trace
 
 
+LABOR_BANDS = ("0–999 kg","1,000–2,499 kg","2,500–3,499 kg","3,500–4,999 kg","5,000+ kg")
+
+def labor_schedule(stories, band_rates, grout_rate=0.0):
+    """Cost each floor independently. First band is lump sum, others THB/kg.
+    A missing band uses the closest available rate, with ties going left.
+    Preserve the donor band's original unit, so lump sums aren't treated as rates.
+    """
+    if len(band_rates)!=5:
+        raise ValueError("Provide five labor weight bands")
+    rates=[None if x is None else number(x) for x in band_rates]
+    available=[i for i,x in enumerate(rates) if x is not None]
+    if not available:
+        raise ValueError("Enter at least one labor rate")
+    grout_rate=number(grout_rate)
+    costs,rows={},[]
+    for s,(area,q) in stories.items():
+        kg=number(q[0])
+        if kg<=0: raise ValueError("Positive strand weight required")
+        band=0 if kg<1000 else 1 if kg<2500 else 2 if kg<3500 else 3 if kg<5000 else 4
+        donor=band if rates[band] is not None else min(available,key=lambda i:(abs(i-band),i))
+        rate=rates[donor]
+        subtotal=rate if donor==0 else rate*kg
+        grout=grout_rate*kg
+        costs[s]=subtotal+grout
+        rows.append({"Story":s,"Strand kg":kg,"Weight band":LABOR_BANDS[band],
+                     "Source band":LABOR_BANDS[donor],"Basis":"Lump sum THB/zone" if donor==0 else "THB/kg",
+                     "Rate":rate,"Placement/stressing THB":subtotal,"Additional grout THB":grout,
+                     "Labor THB":costs[s],"Effective THB/kg":costs[s]/kg,"Fallback":donor!=band})
+    return costs,rows
+
+
 def estimate(stories, rates, freight, labor, target, margin=.25, manual=None, nearest=False):
     area = sum(a for a,q in stories.values())
     kg = sum(q[0] for a,q in stories.values())
     details = []
     for s,(a,q) in stories.items():
         mat = sum(x*y for x,y in zip(q,rates,strict=True))
-        lab = q[0]*labor
+        lab = number(labor[s] if isinstance(labor,Mapping) else q[0]*labor)
         floor_freight = number(freight[s] if isinstance(freight,Mapping) else freight)
         cost = mat+lab+floor_freight
         details.append({"Story":s,"Area m²":a,"Strand kg":q[0],"Materials":mat,
