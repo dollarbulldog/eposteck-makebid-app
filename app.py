@@ -1,5 +1,6 @@
 import io
 import zipfile
+import hashlib
 import pandas as pd
 import streamlit as st
 from access import require_owner
@@ -89,9 +90,11 @@ with st.sidebar:
         using_saved = False
         if bundled_rates is not None:
             data = bundled_rates
-            st.caption("Using unit.txt from the project upload.")
+            st.caption("Starting rates: project unit.txt.")
         elif ratefile:
             data = ratefile.getvalue()
+        elif nas_mode:
+            pause("No unit.txt was found in this project. Upload its correct unit.txt in the sidebar before pricing; general saved rates will not be substituted.")
         elif saved and (not demo or st.checkbox("Use saved unit.txt for this example",value=False)):
             data = saved
             using_saved = True
@@ -102,6 +105,12 @@ with st.sidebar:
         else:
             pause("Add your 25-line unit.txt to the upload to supply private material rates.")
         base = units(data)
+        # Bind editable inputs to the exact project/approval and rate file, not to prior projects.
+        rate_origin = "Project unit.txt" if bundled_rates is not None else ("Uploaded unit.txt" if ratefile else ("Saved unit.txt" if using_saved else "Illustrative demo rates"))
+        rate_hash = hashlib.sha256(data).hexdigest()
+        rate_context = hashlib.sha256(repr((name, source, intake["code"] if nas_mode else "", st.query_params.get("approval", ""), st.session_state.get("nas_received_job","") if nas_mode else "", rate_hash)).encode()).hexdigest()[:24]
+        reset_key = "rate_reset_" + rate_context
+        rate_widget_key = rate_context + "_" + str(st.session_state.get(reset_key,0))
     except (ValueError, OverflowError, OSError) as err:
         status.error(str(err))
         st.stop()
@@ -117,7 +126,9 @@ with st.sidebar:
     st.subheader("Transportation")
     route = intake["location"] if nas_mode else st.selectbox("Province or Bangkok district",sorted(RATES),index=sorted(RATES).index("Krabi") if demo else None,
                          format_func=lambda s:"Khon Kaen (Khonkan)" if s=="Khonkan" else s)
-    mode = st.radio("Freight source",["Truck rates","Saved unit.txt rate"],horizontal=True)
+    mode = st.radio("Freight source",["Truck rates","Saved unit.txt rate"],horizontal=True,
+                    index=1 if nas_mode or bundled_rates is not None or ratefile is not None else 0,
+                    key="freight_source_"+rate_widget_key)
     if mode == "Truck rates" and not route:
         pause("Choose a province or district in the sidebar to enable Run proposal.")
     with st.spinner("Checking today's regular diesel in Thailand…"):
@@ -170,7 +181,7 @@ with st.sidebar:
                           "Maximum zones":limit,"Manual trips":manual_trips,"Savings THB":baseline-raw_total*factor})
         st.caption(f"{t6} × 6-wheel · {t10} × 10-wheel. Freight split equally across {len(stories)} stories.")
     else:
-        freight = st.number_input("Freight ฿ / story",0.,value=base[23])
+        freight = st.number_input("Freight ฿ / story",0.,value=base[23],key="freight_"+rate_widget_key)
         transport.update({"Adjustment":"Already priced · no second adjustment","Adjusted freight THB":freight*len(stories)})
         st.caption("Destination rates and fuel adjustment are bypassed.")
     st.write(f"**฿{freight:,.2f}** per story")
@@ -241,12 +252,17 @@ with st.container(border=True):
         st.info(f"Saved freight ฿{freight:,.2f}/story is treated as already adjusted. No additional diesel charge.")
 summary,editor,storytab,calc = st.tabs(["Proposal","Unit prices","Story costs","GD & assumptions"])
 with editor:
+    st.info(f"Starting cost basis: {rate_origin} · 23 material rates, freight ฿{base[23]:,.2f}/story and labor ฿{base[24]:,.2f}/kg strand.")
+    if st.button("Reset all prices to the loaded unit.txt", key="reset_button_"+rate_context):
+        st.session_state[reset_key] = st.session_state.get(reset_key,0)+1
+        st.session_state.pop("confirmed_pricing_inputs",None)
+        st.rerun()
     st.write("Edit the **THB/unit** column, commit the cell, then select **Run proposal**.")
-    labor = st.number_input("Labor ฿ / kg strand",0.,value=base[24],disabled=scope!="All work")
+    labor = st.number_input("Labor ฿ / kg strand",0.,value=base[24],disabled=scope!="All work",key="labor_"+rate_widget_key)
     qty = [sum(col) for col in zip(*(q for a,q in stories.values()))]
     table = pd.DataFrame({"Material":[i[1] for i in ITEMS],"Unit":[i[2] for i in ITEMS],"Quantity":qty,"THB/unit":base[:23]})
     edited = st.data_editor(table.drop(columns="Quantity"),hide_index=True,width="stretch",disabled=["Material","Unit"],
-        column_config={"THB/unit":st.column_config.NumberColumn(required=True,min_value=0.,format="%.4f")},key=str(data))
+        column_config={"THB/unit":st.column_config.NumberColumn(required=True,min_value=0.,format="%.4f")},key="material_rates_"+rate_widget_key)
     edited["Quantity"] = qty
     rates = [number(x) for x in edited["THB/unit"]]
     unit_data = ("\n".join(map(str,rates+[freight,labor]))+"\n").encode()
@@ -264,10 +280,9 @@ with editor:
     if backup:
         c.download_button("Previous version",backup,"unit.previous.txt",width="stretch")
     st.caption("Download to keep a permanent copy or replace the file on your computer via Save As. Cloud defaults can reset on redeploy or restart.")
-current = (name,source,raw,story_labels,span,scope,route,rates,labor,freight,tier,target,value,policy,manual,margin,scenario_targets,independent_scenarios,project_type,
+current = (name,source,raw,story_labels,span,scope,route,rate_context,rates,labor,freight,tier,target,value,policy,manual,margin,scenario_targets,independent_scenarios,project_type,
            checked.date(),{k:v for k,v in transport.items() if k!="Checked ICT"})
 if nas_mode:
-    import hashlib
     confirmation_key=hashlib.sha256(repr(current).encode()).hexdigest()[:24]
     with (st.container(border=True) if linked_request else st.sidebar):
         with st.form("rate_approval_"+confirmation_key):
@@ -354,7 +369,7 @@ with summary:
             revised=negotiate(selected_variant["buildings"],prices)
             st.dataframe(pd.DataFrame(revised).round(2),hide_index=True,width="stretch")
             st.caption("The original scenario remains unchanged; revised prices need a separate approval.")
-    info = {"Project":name,"Project type":project_type or "","Tier":tier,"Destination":route,"Scope":scope,"Area m²":area,"Strand kg":kg,"Target THB/kg":target,
+    info = {"Project":name,"Project type":project_type or "","Starting cost basis":rate_origin,"Unit.txt SHA256":rate_hash,"Tier":tier,"Destination":route,"Scope":scope,"Area m²":area,"Strand kg":kg,"Target THB/kg":target,
             "Method":policy,"Exact THB/m²":exact,"Quote THB/m²":quote,"Margin":pct,"Reference margin %":margin,**transport}
     out = io.BytesIO()
     with zipfile.ZipFile(out,"w",zipfile.ZIP_DEFLATED) as z:
