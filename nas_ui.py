@@ -114,5 +114,11 @@ def select_nas(st,parser,pause,locations):
     options=[b["id"] for b in manifest["buildings"]]
     label={b["id"]:b["name"] for b in manifest["buildings"]}
     st.caption(f'{manifest["project_name"]} · {len(options)} building dataset(s) loaded')
-    selected=st.multiselect("Buildings to price",options,default=options,format_func=label.get,key="nas_buildings_"+code)
+    # Explicit OLD subfolders are historical versions, never quote them by default.
+    archived=[b for b in options if any(part.strip().casefold()=="old" for part in label[b].replace("\\","/").split("/"))]
+    active=[b for b in options if b not in archived]
+    if archived:
+        st.caption("Historical OLD datasets excluded by default: "+", ".join(label[b] for b in archived))
+    selection_key="nas_buildings_active_"+code+"_"+str(st.session_state.get("nas_received_job","manual"))
+    selected=st.multiselect("Buildings to price",options,default=active,format_func=label.get,key=selection_key)
     return manifest["project_name"],datasets(manifest,files,parser,selected),intake
