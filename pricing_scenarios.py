@@ -69,7 +69,22 @@ def negotiate(approved_rows, proposed_prices):
     return result
 
 def reply_preview(rows):
-    """Client-safe table only; owner must approve exact price before posting."""
-    return [{"Building":r["Building"],"Area (m²)":r["Area m²"],
-             "Approved price (THB/m²)":r["Quote/m²"],
-             "Average strand weight (kg/m²)":r["Strand kg/m²"]} for r in rows]
+    """Client-safe area-weighted unit quote: PT work + helix = total per m²."""
+    if not rows:return []
+    def display(label,area,kg,sales,helix_sales):
+        if area<=0:raise ValueError("Positive quoted area required")
+        total=round(sales/area,2)
+        helix=round(helix_sales/area,2)
+        pt=round(total-helix,2)
+        return {"Building":label,"Area (m²)":round(area,2),
+                "PT work (THB/m²)":pt,"Helix (THB/m²)":helix,
+                "Total price (THB/m²)":total,"Average strand weight (kg/m²)":round(kg/area,2)}
+    result=[]
+    areas,weights,sales,helix_sales=0.,0.,0.,0.
+    for row in rows:
+        area,kg,bid=map(_num,(row["Area m²"],row["Strand kg"],row["Bid THB"]))
+        hs=_num(row["Helix component/m²"])*area
+        result.append(display(row["Building"],area,kg,bid,hs))
+        areas+=area;weights+=kg;sales+=bid;helix_sales+=hs
+    if len(result)>1:result.append(display("Project average",areas,weights,sales,helix_sales))
+    return result
