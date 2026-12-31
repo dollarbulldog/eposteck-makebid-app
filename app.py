@@ -14,6 +14,8 @@ import diesel
 import httpx
 from datetime import datetime
 from engine import ROOT, ITEMS, RATES, WEIGHTS, project, units, prepare, trucks, estimate, number
+from nas_ui import select_nas
+from pricing_scenarios import compare, negotiate, reply_preview
 
 example = "Demo project"
 previous = st.session_state.pop("priced_inputs",None)
@@ -31,15 +33,24 @@ def pause(message):
 
 with st.sidebar:
     st.title("MakeBid")
-    source = inputs.radio("Project data", [example, "Upload project"], horizontal=True)
+    source_choices = [example, "Upload project"]
+    if st.secrets.get("nas_bridge"):
+        source_choices.append("NAS project")
+    source = inputs.radio("Project data", source_choices, horizontal=True)
     demo = source == example
     label = "Example · Three stories"
-    name = st.text_input("Project", label if demo else "New proposal")
+    nas_mode = source == "NAS project"
+    intake = None
+    name = "" if nas_mode else st.text_input("Project", label if demo else "New proposal")
     bundled_rates = None
+    story_labels = {}
+    story_buildings = {}
     try:
         if demo:
             from demo import demo_files
             files = demo_files(ITEMS)
+        elif nas_mode:
+            name, (raw, story_labels, story_buildings, bundled_rates), intake = select_nas(st, project, pause, sorted(RATES))
         else:
             uploads = inputs.file_uploader("Select area.txt and all N-bom.csv files together",
                                            ["csv","txt"], accept_multiple_files=True,
@@ -51,7 +62,8 @@ with st.sidebar:
             if len(files) != len(uploads):
                 raise ValueError("Duplicate filenames. Upload one project at a time.")
             bundled_rates = files.pop("unit.txt",None)
-        raw = project(files)
+        if not nas_mode:
+            raw = project(files)
         ratefile = None if bundled_rates is not None else st.file_uploader("Unit prices · unit.txt", "txt")
         saved = rate_store.read_default()
         using_saved = False
@@ -77,13 +89,13 @@ with st.sidebar:
         st.warning("Illustrative quantities and rates. Upload your project and unit.txt for a real estimate.")
     span = (min(raw),max(raw))
     if len(raw)>1:
-        span = st.select_slider("Story range",list(raw),value=span)
-    scope = st.selectbox("Scope",["All work","Supply only","Hardware only"])
+        span = st.select_slider("Story range",list(raw),value=span,format_func=lambda x:story_labels.get(x,str(x)))
+    scope = intake["scope"] if nas_mode else st.selectbox("Scope",["All work","Supply only","Hardware only"])
     stories = {s:(a,prepare(q,scope=="Hardware only")) for s,(a,q) in raw.items() if span[0]<=s<=span[1]}
     if scope != "All work":
         st.caption("Labor excluded." + (" Cement excluded." if scope=="Hardware only" else ""))
     st.subheader("Transportation")
-    route = st.selectbox("Province or Bangkok district",sorted(RATES),index=sorted(RATES).index("Krabi") if demo else None,
+    route = intake["location"] if nas_mode else st.selectbox("Province or Bangkok district",sorted(RATES),index=sorted(RATES).index("Krabi") if demo else None,
                          format_func=lambda s:"Khon Kaen (Khonkan)" if s=="Khonkan" else s)
     mode = st.radio("Freight source",["Truck rates","Saved unit.txt rate"],horizontal=True)
     if mode == "Truck rates" and not route:
@@ -113,7 +125,10 @@ with st.sidebar:
         r10 = d.number_input("Base ฿ / 10-wheel",0.,value=float(RATES[route]["10"]),key=route+"10")
         method = st.selectbox("Diesel adjustment",["Proportional","Legacy Excel VBA"])
         factor = diesel.multiplier(fuel,method=="Legacy Excel VBA")
-        combined = len(stories)>1 and st.checkbox("Combine zones in one delivery")
+        multi_building = len({story_buildings.get(s,"") for s in stories})>1
+        if multi_building:
+            st.caption("Separate floor dispatches across buildings; cross-building grouping is disabled.")
+        combined = not multi_building and len(stories)>1 and st.checkbox("Combine zones in one delivery")
         limit = st.number_input("Maximum zones per dispatch",2,len(stories),2) if combined else 1
         separate = deliveries(stories,1,r6,r10)
         plan = deliveries(stories,limit,r6,r10) if combined else separate
@@ -154,6 +169,17 @@ with st.sidebar:
         value = st.number_input("Custom target ฿/kg",5.,value=7.,step=.25)
     target = tier_target(tier,kg,value)
     st.caption(f"Required profit ฿{kg*target:,.2f} · ฿{target:,.3f}/kg")
+    scenario_text = ", ".join(map(str,intake["targets"])) if nas_mode else st.text_input("Comparison targets · THB/kg", "5, 6, 7, 8, 9, 10")
+    independent_scenarios = nas_mode and st.checkbox("Compare individually priced buildings",value=True)
+    project_type = intake["project_type"] if nas_mode else None
+    if nas_mode and project_type is None:
+        pause("Confirm whether this project is for bidding or construction.")
+    try:
+        scenario_targets = list(dict.fromkeys(number(v) for v in scenario_text.split(",") if v.strip()))
+        if not 1 <= len(scenario_targets) <= 8 or any(t < 5 or t > 1000 for t in scenario_targets):
+            raise ValueError
+    except ValueError:
+        pause("Enter 1–8 comma-separated comparison targets between 5 and 1000 THB/kg.")
     policy = st.selectbox("Quote method",["GD · round up to ฿5","GD · nearest ฿5","Manual"])
     manual = st.number_input("Quote ฿ / m²",0.,value=350.) if policy=="Manual" else None
     margin = st.selectbox("Story reference margin (%)",[15,20,25,30,35],index=2)
@@ -185,6 +211,8 @@ with st.container(border=True):
                 batch["Material kg"] = sum(sum(q*w for q,w in zip(stories[int(s)][1],WEIGHTS))
                                            for s in batch["Zones"].split(", "))
                 batch["Capacity kg"] = batch["6-wheel trips"]*6000+batch["10-wheel trips"]*11500
+                if nas_mode:
+                    batch["Zones"] = ", ".join(story_labels[int(x)] for x in batch["Zones"].split(", "))
             if any(b["Material kg"]>b["Capacity kg"] for b in plan):
                 st.warning("Estimated material weight exceeds the strand-based truck capacity on at least one dispatch. Reduce zones or revise truck counts before quoting.")
             with st.expander("Delivery schedule",expanded=combined):
@@ -216,8 +244,20 @@ with editor:
     if backup:
         c.download_button("Previous version",backup,"unit.previous.txt",width="stretch")
     st.caption("Download to keep a permanent copy or replace the file on your computer via Save As. Cloud defaults can reset on redeploy or restart.")
-current = (name,source,raw,span,scope,route,rates,labor,freight,tier,target,value,policy,manual,margin,
+current = (name,source,raw,story_labels,span,scope,route,rates,labor,freight,tier,target,value,policy,manual,margin,scenario_targets,independent_scenarios,project_type,
            checked.date(),{k:v for k,v in transport.items() if k!="Checked ICT"})
+if nas_mode:
+    import hashlib
+    confirmation_key=hashlib.sha256(repr(current).encode()).hexdigest()[:24]
+    with st.sidebar:
+        with st.form("rate_approval_"+confirmation_key):
+            st.caption("Review the Unit prices tab and freight calculation before approving.")
+            confirmed=st.checkbox("I confirm the current unit prices, labor, freight, scope and profit targets.")
+            approve_rates=st.form_submit_button("Confirm pricing inputs")
+        if approve_rates and confirmed:
+            st.session_state["confirmed_pricing_inputs"]=confirmation_key
+    if st.session_state.get("confirmed_pricing_inputs")!=confirmation_key:
+        pause("Review and confirm the pricing inputs. Any changed price requires a new confirmation.")
 clicked = run_slot.button("Run proposal",type="primary",width="stretch",key="run_proposal")
 if not clicked and current != previous:
     status.info("Review the diesel check and unit prices, then select Run proposal." if previous is None
@@ -226,6 +266,9 @@ if not clicked and current != previous:
 st.session_state.priced_inputs = current
 details, exact, trace = estimate(stories,rates,freight,labor if scope=="All work" else 0.,target,margin/100,manual,"nearest" in policy)
 df = pd.DataFrame(details)
+if nas_mode:
+    df["Building"] = df["Story"].map(story_buildings)
+    df["Story"] = df["Story"].map(story_labels)
 quote = details[0]["Quote/m²"]
 cost, revenue, profit = (df[k].sum() for k in ["Cost","Revenue","Profit"])
 materials = edited.copy()
@@ -249,6 +292,13 @@ with summary:
     parts = [df[k].sum() for k in ["Materials","Labor","Freight"]]+[cost,revenue,profit]
     breakdown = pd.DataFrame({"Component":["Materials","Labor","Freight","Total cost","Bid","Profit"],"THB":parts,
                               "THB/m²":[x/area for x in parts],"THB/kg strand":[x/kg for x in parts]})
+    if nas_mode:
+        st.subheader("Building totals")
+        bdf = df.groupby("Building", as_index=False)[["Area m²","Strand kg","Cost","Revenue","Profit"]].sum()
+        bdf["Quote/m²"] = bdf.Revenue / bdf["Area m²"]
+        bdf["Profit/kg"] = bdf.Profit / bdf["Strand kg"]
+        bdf["Strand kg/m²"] = bdf["Strand kg"] / bdf["Area m²"]
+        st.dataframe(bdf.round(2),hide_index=True,width="stretch")
     a.subheader("Cost breakdown")
     a.dataframe(breakdown.round(2),hide_index=True,width="stretch")
     b.subheader("Profit by story · THB")
@@ -261,14 +311,30 @@ with summary:
     with st.expander("Material totals and weights"):
         st.dataframe(materials.round(5),hide_index=True)
     comparisons = []
-    for label, goal in zip(["Hardest","Competitive","Standard","Favorable 8","Favorable 9","Favorable 10","Tiny"],[5,6,7,8,9,10,tier_target(TIERS[4],kg,value if tier==TIERS[4] else 10.01)]):
+    for goal in scenario_targets:
+        label = f"Target {goal:g} THB/kg"
         rate = estimate(stories,rates,freight,labor if scope=="All work" else 0.,goal)[0][0]["Quote/m²"]
         gain = rate*area-cost
         comparisons.append([label,goal,rate,rate*area,gain,gain/kg])
     scenarios = pd.DataFrame(comparisons,columns=["Tier","Target/kg","Quote/m²","Bid THB","Profit THB","Actual/kg"])
-    with st.expander("Compare tiers · rounded up to ฿5/m²",expanded=True):
+    with st.expander("Compare requested profit scenarios · rounded up to ฿5/m²",expanded=True):
         st.dataframe(scenarios.round(2),hide_index=True,width="stretch")
-    info = {"Project":name,"Tier":tier,"Destination":route,"Scope":scope,"Area m²":area,"Strand kg":kg,"Target THB/kg":target,
+    if nas_mode:
+        variants=compare(details,story_buildings,scenario_targets,separate=independent_scenarios)
+        variant_rows=[{"Target THB/kg":v["target"],**row} for v in variants for row in v["buildings"]+[v["total"]]]
+        st.subheader("Private building scenarios")
+        st.caption("All alternatives use the same verified cost basis. Profit and cost remain private.")
+        st.dataframe(pd.DataFrame(variant_rows).round(2),hide_index=True,width="stretch")
+        goal=st.selectbox("Select scenario for review",scenario_targets)
+        selected_variant=next(v for v in variants if v["target"]==goal)
+        st.caption("Proposed ClickUp table preview — still requires your explicit approval.")
+        st.dataframe(pd.DataFrame(reply_preview(selected_variant["buildings"])).round(2),hide_index=True)
+        if st.checkbox("Compare a negotiated price"):
+            prices={r["Building"]:st.number_input(f"Negotiated THB/m² · {r['Building']}",min_value=0.0,value=float(r["Quote/m²"]),key=f"nego_{i}_{goal}") for i,r in enumerate(selected_variant["buildings"])}
+            revised=negotiate(selected_variant["buildings"],prices)
+            st.dataframe(pd.DataFrame(revised).round(2),hide_index=True,width="stretch")
+            st.caption("The original scenario remains unchanged; revised prices need a separate approval.")
+    info = {"Project":name,"Project type":project_type or "","Tier":tier,"Destination":route,"Scope":scope,"Area m²":area,"Strand kg":kg,"Target THB/kg":target,
             "Method":policy,"Exact THB/m²":exact,"Quote THB/m²":quote,"Margin":pct,"Reference margin %":margin,**transport}
     out = io.BytesIO()
     with zipfile.ZipFile(out,"w",zipfile.ZIP_DEFLATED) as z:
@@ -276,6 +342,9 @@ with summary:
             if filename=="proposal" and name.lstrip().startswith(("=","+","-","@")):
                 frame.at[0,"Project"]="'"+name
             z.writestr(filename+".csv",frame.to_csv(index=False,float_format="%.6f").encode("utf-8-sig"))
+        if nas_mode:
+            z.writestr("buildings.csv",bdf.to_csv(index=False,float_format="%.6f").encode("utf-8-sig"))
+            z.writestr("building_scenarios.csv",pd.DataFrame(variant_rows).to_csv(index=False,float_format="%.6f").encode("utf-8-sig"))
         if plan:
             z.writestr("deliveries.csv",pd.DataFrame(plan).to_csv(index=False,float_format="%.6f").encode("utf-8-sig"))
         z.writestr("unit.txt",unit_data)
@@ -283,7 +352,7 @@ with summary:
 with storytab:
     st.caption(f"Suggested/m² uses {margin}% margin. Quote/m² applies one selling rate to all selected stories.")
     st.dataframe(df.round(2),hide_index=True,width="stretch")
-    s = st.selectbox("Review bill of materials",list(stories))
+    s = st.selectbox("Review bill of materials",list(stories),format_func=lambda x:story_labels.get(x,str(x)))
     st.dataframe(pd.DataFrame({"Material":table.Material,"CSV":raw[s][1]+[None],"Priced":stories[s][1],"Unit":table.Unit,
                                "THB":[x*y for x,y in zip(stories[s][1],rates)]}),hide_index=True)
 with calc:
@@ -292,5 +361,6 @@ with calc:
     st.write("Quantities round to whole units, ties to even. Ducts combine in pairs (75 + 60 and 47 + 42), each rounded up to 6 m lengths. Bar chairs use 5% of rounded strand kg.")
     st.write("Truck counts use strand alone per dispatch. Up to 6,000 kg uses a 6-wheel trip. Larger loads use 11,500 kg trucks plus any remainder. Proportional freight uses current diesel / 29.94. Legacy Excel VBA uses 1.01 / 0.89 × (1.01 + 0.03 × (fuel − 34)).")
     st.write("Monthly target = 8 + 2 × max(0, 1 − volume / 200). Profit covers the costs shown only. No additional overhead or tax is included.")
+
 
 
