@@ -3,10 +3,12 @@ import zipfile
 import hashlib
 import pandas as pd
 import streamlit as st
-from access import require_owner
+"""POSTECK MakeBid. Deployment is restricted by Streamlit Community Cloud private hosting."""
+# from access import require_owner  # Retained for restoration of in-app Google authentication.
 
 st.set_page_config(page_title="POSTECK · MakeBid", layout="wide")
-require_owner()
+# require_owner()  # Disabled 2026-12-31 only after verifying private hosting. RESTORE import and call before making this app public.
+# Keep the Streamlit app private and restrict viewers to the authorized owner; native hosting authentication is the active access control.
 
 from engine import TIERS, tier_target
 from engine import deliveries
